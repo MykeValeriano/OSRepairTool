@@ -1,0 +1,6 @@
+{
+  "name": "RescueDrive Studio",
+  "description": "Plan, configure, and export a bootable dual-environment USB rescue drive with an embedded offline AI diagnostic agent for Windows repair.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
