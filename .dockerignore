@@ -1,0 +1,14 @@
+node_modules
+dist
+build
+coverage
+.git
+.gitignore
+.env*
+*.log
+.DS_Store
+docs
+README.md
+Dockerfile
+docker-compose.yml
+nginx.conf

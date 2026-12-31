@@ -206,3 +206,17 @@ flowchart TD
   Valid -->|"No"| Decline["Block execution & Log DECLINED"]
   Valid -->|"Yes"| Exec
 ```
+
+---
+
+## 8. Studio Container Build & Serving Flow
+
+```mermaid
+flowchart LR
+  SRC["Cloned Repository\n(package.json, src/, vite.config.ts)"] --> BUILD["Stage 1: node:22-alpine\nnpm install && npm run build"]
+  BUILD --> DIST["/app/dist\n(Static HTML/JS/CSS)"]
+  DIST --> NGINX["Stage 2: nginx-unprivileged:1.27-alpine\nNon-root user · Port 8080"]
+  NGINX --> HEALTH["GET /healthz → 200 ok"]
+  NGINX --> BROWSER["User Browser\nhttp://localhost:3000\n(localStorage state + ZIP export)"]
+```
+

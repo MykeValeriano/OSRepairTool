@@ -69,3 +69,18 @@ Instead of loading all playbooks into a small local context window, `search_kb` 
 | **Path Traversal Protection** | `backup_linux_home` enforces `relative_to()` checks inside `/mnt/linux_ro/home/<user>`; model switching validates `target.parent.resolve() == MODELS_DIR.resolve()` and `.gguf` suffix. |
 | **Domain-Specific Guardrails** | System prompt and playbooks prohibit `fsck` on mounted partitions, `bootrec /fixmbr` on GPT/UEFI dual-boot systems, `chkdsk /f` on ReFS/Cluster volumes, Windows 10/11 ISOs against Windows Server DISM, and SAM resets on Active Directory Domain Controllers. |
 | **Full Audit Log** | Every prompt, tool event, backup, model switch, approval, decline, and command output is appended to `session.log` and exportable to Markdown via `export_case_report()`. |
+
+---
+
+## 5. Containerized Studio Deployment
+
+RescueDrive Studio (Stage 1) can be self-hosted locally or on an internal team server using the included Docker setup (`Dockerfile`, `nginx.conf`, `docker-compose.yml`, `.dockerignore`):
+
+1. **Builder Stage (`node:22-alpine`)**: Installs dependencies via `npm install --no-audit --no-fund` (repository tracks `bun.lock`, not `package-lock.json`) and compiles the static SPA into `/app/dist`.
+2. **Runner Stage (`nginxinc/nginx-unprivileged:1.27-alpine`)**: Runs as a non-root user serving `/usr/share/nginx/html` on port **`8080`** (mapped to host **`3000`** in `docker-compose.yml`).
+3. **Hardening & Operations**:
+   - Exposes `GET /healthz` returning `200 ok` for Docker health checks.
+   - Enables gzip compression and 1-year immutable caching for fingerprinted `/assets/*` files.
+   - Sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN` (preserving the sandboxed `srcDoc` preview iframe for `agent/gui.html`), and `Referrer-Policy`.
+   - All user configurations and KB edits still remain client-side in browser `localStorage`; the container holds no persistent database or secrets.
+

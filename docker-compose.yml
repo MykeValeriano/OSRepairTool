@@ -1,0 +1,10 @@
+services:
+  rescuedrive-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rescuedrive-studio:latest
+    container_name: rescuedrive-studio
+    ports:
+      - "3000:8080"
+    restart: unless-stopped

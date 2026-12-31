@@ -161,3 +161,19 @@ Any proposed command matching one or more patterns below forces **high-risk conf
 - **Portability**: Works offline across air-gapped laptops, desktops, dual-boot machines, and servers (with optional vendor RAID drivers staged in `drivers/`).
 - **Performance**: Tiered `Q4_K_M` models match host RAM (`8 GB` → 4B/Nemotron-4B, `16 GB` → 9B/gpt-oss-20b, `32 GB+` → 35B MoE/30B MoE).
 - **Persistence**: Studio configuration stays in browser `localStorage`; target-PC case notes stay on the USB's `AI_DATA` partition.
+
+---
+
+## 9. Container Deployment Spec (Stage 1 Studio)
+
+| File / Setting | Value |
+| --- | --- |
+| `Dockerfile` | Multi-stage build: `node:22-alpine` (`npm install` + `npm run build`) → `nginxinc/nginx-unprivileged:1.27-alpine` |
+| Container Port | `8080` (non-root user) |
+| Default Host Port | `3000` (`docker-compose.yml` maps `"3000:8080"`) |
+| Health Endpoint | `GET /healthz` → `200 ok\n` (checked every `30s`, timeout `3s`, retries `3`) |
+| Compression & Cache | Gzip enabled; `/assets/` served with `Cache-Control: public, immutable` (`1y`); SPA fallback to `/index.html` |
+| Security Headers | `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin` |
+| Build Exclusions (`.dockerignore`) | `node_modules`, `dist`, `build`, `coverage`, `.git`, `.env*`, `*.log`, `docs`, `README.md`, Docker config files |
+| Environment Variables | None required |
+

@@ -131,6 +131,19 @@ npm run build    # Build production bundle into dist/
 npm run preview  # Preview the production build
 ```
 
+### Run with Docker
+```bash
+# Using Docker Compose (recommended)
+docker compose up --build -d
+# Open http://localhost:3000
+
+# Or with Docker directly
+docker build -t rescuedrive-studio .
+docker run --rm -p 3000:8080 rescuedrive-studio
+```
+
+The container builds the static Vite bundle with `node:22-alpine` and serves it as a non-root user with `nginxinc/nginx-unprivileged:1.27-alpine` (healthcheck at `/healthz`).
+
 ### Source Structure
 ```text
 src/
