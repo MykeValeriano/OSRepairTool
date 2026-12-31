@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 300" width="1120" height="300" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="dArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb"/>
+    </marker>
+    <filter id="sh8" x="-4%" y="-6%" width="108%" height="114%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="300" rx="16" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="36" y="42" font-size="20" font-weight="700" fill="#0f172a">Studio Container Build &amp; Serving Flow</text>
+  <text x="36" y="64" font-size="13" fill="#64748b">Multi-stage Dockerfile compiles the static Vite bundle and serves it as a non-root user on port 8080</text>
+
+  <!-- Node 1 -->
+  <rect x="36" y="106" width="212" height="122" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" filter="url(#sh8)"/>
+  <text x="142" y="138" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Cloned Repository</text>
+  <text x="142" y="162" text-anchor="middle" font-size="11.5" fill="#475569">package.json · src/</text>
+  <text x="142" y="180" text-anchor="middle" font-size="11.5" fill="#475569">vite.config.ts · index.html</text>
+  <text x="142" y="206" text-anchor="middle" font-size="10.5" fill="#94a3b8">.dockerignore excludes docs/git</text>
+
+  <!-- Arrow 1 -->
+  <line x1="248" y1="167" x2="288" y2="167" stroke="#2563eb" stroke-width="2" marker-end="url(#dArr)"/>
+
+  <!-- Node 2 -->
+  <rect x="292" y="106" width="234" height="122" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5" filter="url(#sh8)"/>
+  <text x="409" y="134" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8">STAGE 1 · BUILDER</text>
+  <text x="409" y="156" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f172a">node:22-alpine</text>
+  <text x="409" y="180" text-anchor="middle" font-size="11.5" fill="#1e3a8a">npm install --no-audit</text>
+  <text x="409" y="198" text-anchor="middle" font-size="11.5" fill="#1e3a8a">npm run build → /app/dist</text>
+
+  <!-- Arrow 2 -->
+  <line x1="526" y1="167" x2="566" y2="167" stroke="#2563eb" stroke-width="2" marker-end="url(#dArr)"/>
+
+  <!-- Node 3 -->
+  <rect x="570" y="106" width="260" height="122" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.5" filter="url(#sh8)"/>
+  <text x="700" y="134" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">STAGE 2 · RUNNER</text>
+  <text x="700" y="156" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">nginx-unprivileged:1.27</text>
+  <text x="700" y="180" text-anchor="middle" font-size="11.5" fill="#14532d">Non-root · Port 8080 · Gzip</text>
+  <text x="700" y="198" text-anchor="middle" font-size="11.5" fill="#14532d">Healthcheck: GET /healthz</text>
+
+  <!-- Arrow 3 -->
+  <line x1="830" y1="167" x2="870" y2="167" stroke="#2563eb" stroke-width="2" marker-end="url(#dArr)"/>
+
+  <!-- Node 4 -->
+  <rect x="874" y="106" width="210" height="122" rx="10" fill="#0f172a" filter="url(#sh8)"/>
+  <text x="979" y="138" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">User Browser</text>
+  <text x="979" y="162" text-anchor="middle" font-size="12" font-weight="600" fill="#60a5fa">http://localhost:3000</text>
+  <text x="979" y="184" text-anchor="middle" font-size="11" fill="#cbd5e1">docker-compose: 3000→8080</text>
+  <text x="979" y="204" text-anchor="middle" font-size="10.5" fill="#94a3b8">localStorage + ZIP export</text>
+
+  <!-- Bottom note -->
+  <text x="560" y="264" text-anchor="middle" font-size="11.5" fill="#64748b">Start command: docker compose up --build -d  ·  Zero env vars, secrets, or database required</text>
+</svg>

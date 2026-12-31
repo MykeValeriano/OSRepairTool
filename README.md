@@ -11,7 +11,7 @@ It runs entirely in the browser with local persistence (`localStorage` key `resc
 
 - **[Architecture](docs/ARCHITECTURE.md)** — Two-stage system design, dual-partition runtime topology, concurrency model, cross-OS handoff, and security controls.
 - **[Technical Specifications](docs/SPECS.md)** — `ScriptConfig` schema, exported ZIP manifest, local HTTP API spec, tool contracts, `active_case.json` schema, Windows Server detection rules, and danger guardrails.
-- **[Mermaid Diagrams](docs/DIAGRAMS.md)** — Visual diagrams for architecture, USB layout, repair sequence, cross-OS lifecycle, model switching, edition detection, and high-risk gating.
+- **[Architecture & Flow Diagrams (SVG)](docs/DIAGRAMS.md)** — Vector diagrams for architecture, USB layout, repair sequence, cross-OS lifecycle, model switching, Windows Server detection, high-risk gating, and Docker deployment.
 
 ---
 
