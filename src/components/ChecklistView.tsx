@@ -209,7 +209,7 @@ export function ChecklistView({
                           <a
                             href={item.url}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             onClick={(e) => e.stopPropagation()}
                             className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline pt-0.5"
                           >
