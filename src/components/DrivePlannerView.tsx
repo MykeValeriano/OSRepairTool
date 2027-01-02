@@ -240,30 +240,30 @@ export function DrivePlannerView({
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-2">
-          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Ventoy partition</span>
+          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Partition 1 · Ventoy</span>
           <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-50">
             {math.ventoyPartitionGB.toFixed(0)} GB
           </span>
           <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {math.ventoyFilesGB.toFixed(1)} GB ISOs · +{math.ventoyHeadroomGB} GB free
+            {math.ventoyFilesGB.toFixed(1)} GB ISOs · +{math.ventoyHeadroomGB} GB empty
           </span>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 rounded-xl p-5 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-blue-700 dark:text-blue-400">Ventoy2Disk reserve (MB)</span>
+            <span className="text-xs font-medium text-blue-700 dark:text-blue-400">Partition 2 · Reserve (MB)</span>
             <CopyButton value={String(math.aiDataPreserveMB)} label="Copy" compact />
           </div>
           <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-50">
             {math.aiDataPreserveMB.toLocaleString()} MB
           </span>
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Enter in Partition Configuration → {config.volumeLabel}
+            Paste in Ventoy2Disk → becomes {config.volumeLabel}
           </span>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-2">
-          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Free backup space</span>
+          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Backup room inside {config.volumeLabel}</span>
           <span
             className={`text-2xl font-semibold font-mono tabular-nums ${
               math.overflow ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-slate-50'
@@ -272,67 +272,150 @@ export function DrivePlannerView({
             {math.overflow ? `-${math.overflowGB.toFixed(1)}` : math.aiDataFreeBackupGB.toFixed(1)} GB
           </span>
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            For ddrescue images &amp; registry backups
+            Empty space inside {config.volumeLabel} (not a 3rd partition)
           </span>
         </div>
       </section>
 
-      {/* Visual Partition Allocation Bar */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+      {/* Visual Two-Partition Allocation Map */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">Partition Allocation Map</h2>
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              Partition Allocation Map (Only 2 Data Partitions)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Format <strong>100%</strong> of the reserved space as a single <code className="font-mono">{config.volumeLabel}</code> partition — leave <strong>0 GB unallocated</strong>.
+            </p>
+          </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            Total planned: {(math.ventoyFilesGB + math.aiDataFilesGB).toFixed(2)} GB payload on {math.usableGB.toFixed(1)} GB usable
+            {(math.ventoyFilesGB + math.aiDataFilesGB).toFixed(1)} GB files on {math.usableGB.toFixed(1)} GB usable
           </p>
         </div>
 
-        <div className="h-7 w-full rounded-lg overflow-hidden flex bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+        {/* Grouped Two-Partition Visual Bar */}
+        <div className="flex flex-col sm:flex-row gap-3">
+          {/* Partition 1 Container */}
           <div
-            style={{ width: `${pctVentoyFiles}%` }}
-            className="bg-slate-800 dark:bg-slate-200 transition-opacity duration-200"
-            title={`Ventoy ISOs: ${math.ventoyFilesGB} GB`}
-          />
+            style={{ flexGrow: Math.max(18, Math.round(pctVentoyFiles + pctVentoyHeadroom)) }}
+            className="min-w-0 space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                Partition 1: Ventoy
+              </span>
+              <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                ~{math.ventoyPartitionGB.toFixed(0)} GB
+              </span>
+            </div>
+            <div className="h-9 w-full rounded-lg overflow-hidden flex border-2 border-slate-400 dark:border-slate-500 bg-slate-100 dark:bg-slate-800">
+              <div
+                style={{
+                  width: `${math.ventoyPartitionGB > 0 ? Math.min(100, (math.ventoyFilesGB / math.ventoyPartitionGB) * 100) : 0}%`,
+                }}
+                className="bg-slate-800 dark:bg-slate-200 flex items-center justify-center overflow-hidden"
+                title={`Ventoy ISOs: ${math.ventoyFilesGB.toFixed(1)} GB`}
+              >
+                <span className="text-[10px] font-medium text-white dark:text-slate-900 truncate px-1.5">
+                  ISOs
+                </span>
+              </div>
+              <div
+                style={{
+                  width: `${math.ventoyPartitionGB > 0 ? Math.max(0, ((math.ventoyPartitionGB - math.ventoyFilesGB) / math.ventoyPartitionGB) * 100) : 0}%`,
+                }}
+                className="bg-slate-200 dark:bg-slate-700"
+                title={`Empty inside Ventoy: ${Math.max(0, math.ventoyPartitionGB - math.ventoyFilesGB).toFixed(1)} GB`}
+              />
+            </div>
+          </div>
+
+          {/* Partition 2 Container */}
           <div
-            style={{ width: `${pctVentoyHeadroom}%` }}
-            className="bg-slate-300 dark:bg-slate-600 transition-opacity duration-200"
-            title={`Ventoy Headroom: ${(math.ventoyPartitionGB - math.ventoyFilesGB).toFixed(1)} GB`}
-          />
-          <div
-            style={{ width: `${pctAiFiles}%` }}
-            className="bg-blue-700 dark:bg-blue-500 transition-opacity duration-200"
-            title={`${config.volumeLabel} Assets: ${math.aiDataFilesGB} GB`}
-          />
-          <div
-            style={{ width: `${pctFree}%` }}
-            className="bg-emerald-100 dark:bg-emerald-950/60 transition-opacity duration-200"
-            title={`Emergency Backup Space: ${Math.max(0, math.aiDataFreeBackupGB).toFixed(1)} GB`}
-          />
+            style={{ flexGrow: Math.max(25, Math.round(pctAiFiles + pctFree)) }}
+            className="min-w-0 space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                Partition 2: {config.volumeLabel} (exFAT)
+              </span>
+              <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                ~{math.aiDataPartitionGB.toFixed(0)} GB ({math.aiDataPreserveMB.toLocaleString()} MB)
+              </span>
+            </div>
+            <div className="h-9 w-full rounded-lg overflow-hidden flex border-2 border-blue-600 dark:border-blue-400 bg-emerald-50 dark:bg-emerald-950/40">
+              <div
+                style={{
+                  width: `${math.aiDataPartitionGB > 0 ? Math.min(100, (math.aiDataFilesGB / math.aiDataPartitionGB) * 100) : 0}%`,
+                }}
+                className="bg-blue-700 dark:bg-blue-500 flex items-center justify-center overflow-hidden"
+                title={`${config.volumeLabel} models & runtime: ${math.aiDataFilesGB.toFixed(1)} GB`}
+              >
+                <span className="text-[10px] font-medium text-white truncate px-1.5">
+                  AI files ({math.aiDataFilesGB.toFixed(1)} GB)
+                </span>
+              </div>
+              <div
+                style={{
+                  width: `${math.aiDataPartitionGB > 0 ? Math.max(0, (math.aiDataFreeBackupGB / math.aiDataPartitionGB) * 100) : 0}%`,
+                }}
+                className="bg-emerald-100 dark:bg-emerald-950/60 flex items-center justify-center overflow-hidden"
+                title={`Empty inside ${config.volumeLabel} for backups: ${Math.max(0, math.aiDataFreeBackupGB).toFixed(1)} GB`}
+              >
+                {!math.overflow && math.aiDataFreeBackupGB > 4 && (
+                  <span className="text-[10px] font-medium text-emerald-900 dark:text-emerald-200 truncate px-1.5">
+                    Empty inside {config.volumeLabel} ({math.aiDataFreeBackupGB.toFixed(1)} GB backups)
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600 dark:text-slate-300">
-          <div className="inline-flex items-center gap-2">
-            <span className="w-3 h-3 rounded-xs bg-slate-800 dark:bg-slate-200" aria-hidden="true" />
-            <span>Ventoy ISOs</span>
-            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">{math.ventoyFilesGB.toFixed(1)} GB</span>
+        {/* Clear Side-by-Side Instructions */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+          <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                1. Ventoy (~{math.ventoyPartitionGB.toFixed(0)} GB) — Auto-created
+              </span>
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">exFAT</span>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Ventoy2Disk creates and formats this automatically (along with a tiny hidden ~32 MB <code className="font-mono">VTOYEFI</code> boot partition — leave both untouched).
+            </p>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300 pt-0.5">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-slate-800 dark:bg-slate-200" aria-hidden="true" />
+                ISOs: <strong className="font-mono tabular-nums">{math.ventoyFilesGB.toFixed(1)} GB</strong>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-slate-200 dark:bg-slate-700 border border-slate-400 dark:border-slate-500" aria-hidden="true" />
+                Headroom: <strong className="font-mono tabular-nums">{Math.max(0, math.ventoyPartitionGB - math.ventoyFilesGB).toFixed(1)} GB</strong>
+              </span>
+            </div>
           </div>
-          <div className="inline-flex items-center gap-2">
-            <span className="w-3 h-3 rounded-xs bg-slate-300 dark:bg-slate-600" aria-hidden="true" />
-            <span>Ventoy headroom</span>
-            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {Math.max(0, math.ventoyPartitionGB - math.ventoyFilesGB).toFixed(1)} GB
-            </span>
-          </div>
-          <div className="inline-flex items-center gap-2">
-            <span className="w-3 h-3 rounded-xs bg-blue-700 dark:bg-blue-500" aria-hidden="true" />
-            <span>{config.volumeLabel} models &amp; runtime</span>
-            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">{math.aiDataFilesGB.toFixed(1)} GB</span>
-          </div>
-          <div className="inline-flex items-center gap-2">
-            <span className="w-3 h-3 rounded-xs bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-700" aria-hidden="true" />
-            <span>Free backup space</span>
-            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {Math.max(0, math.aiDataFreeBackupGB).toFixed(1)} GB
-            </span>
+
+          <div className="rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/20 p-4 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-blue-900 dark:text-blue-200">
+                2. {config.volumeLabel} (~{math.aiDataPartitionGB.toFixed(0)} GB) — Format ALL of it
+              </span>
+              <span className="text-[11px] font-mono text-blue-700 dark:text-blue-400">exFAT</span>
+            </div>
+            <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+              After Ventoy installs, this <strong className="font-mono">{math.aiDataPreserveMB.toLocaleString()} MB</strong> appears as unallocated space. Format the <strong>entire</strong> block as one <code className="font-mono">exFAT</code> volume labeled <code className="font-mono">{config.volumeLabel}</code>. Do <strong>not</strong> make a 3rd partition.
+            </p>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300 pt-0.5">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-blue-700 dark:bg-blue-500" aria-hidden="true" />
+                Models &amp; kit: <strong className="font-mono tabular-nums">{math.aiDataFilesGB.toFixed(1)} GB</strong>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-400 dark:border-emerald-700" aria-hidden="true" />
+                Free for backups: <strong className="font-mono tabular-nums">{Math.max(0, math.aiDataFreeBackupGB).toFixed(1)} GB</strong>
+              </span>
+            </div>
           </div>
         </div>
       </section>

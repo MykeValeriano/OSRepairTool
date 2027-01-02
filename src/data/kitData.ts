@@ -514,20 +514,20 @@ export const INITIAL_CHECKLIST: ChecklistItem[] = [
   {
     id: 'part_ventoy_opts',
     phase: 2,
-    title: 'Reserve bottom space in Ventoy2Disk',
-    detail: 'Open Option → Partition Configuration, enable Preserve some space at the bottom of the disk, and enter the exact MB figure calculated in Drive Planner.',
+    title: 'Reserve space for Partition 2 (AI_DATA) in Ventoy2Disk',
+    detail: 'Open Option → Partition Configuration, enable "Preserve some space at the bottom of the disk", and paste the exact MB figure from Drive Planner. After installing, this block will appear as unallocated/free space — that is expected and becomes ALL of your AI_DATA partition.',
   },
   {
     id: 'part_style',
     phase: 2,
     title: 'Select partition style and install Ventoy',
-    detail: 'Choose Option → Partition Style → GPT (recommended for modern UEFI PCs; Legacy BIOS remains supported), then click Install.',
+    detail: 'Choose Option → Partition Style → GPT (recommended for modern UEFI PCs; Legacy BIOS remains supported), then click Install. Ventoy creates Partition 1 (Ventoy) plus a tiny hidden ~32 MB VTOYEFI partition — leave both untouched.',
   },
   {
     id: 'part_format_exfat',
     phase: 2,
-    title: 'Format unallocated space as exFAT',
-    detail: 'In Disk Management or GParted, create a new exFAT volume in the reserved space and label it strictly to match your configured volume label.',
+    title: 'Format 100% of the reserved unallocated space as exFAT',
+    detail: 'Use the ENTIRE unallocated block for ONE partition labeled exactly to match your Drive Planner volume label (default: AI_DATA) — leave 0 GB unallocated and do NOT create a 3rd partition for backups. Windows: Win+X → Disk Management → right-click Unallocated → New Simple Volume → exFAT. Ubuntu/Linux: run "sudo apt install -y exfatprogs", reopen Disks → click Free Space → "+" → full size → Type: Other → exFAT.',
   },
   {
     id: 'stage_isos',
