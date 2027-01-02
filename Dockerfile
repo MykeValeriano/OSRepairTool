@@ -2,9 +2,9 @@
 FROM node:22-alpine AS builder
 WORKDIR /app
 
-# Install dependencies (uses npm install because this repo tracks bun.lock instead of package-lock.json)
+# Install dependencies (--legacy-peer-deps avoids npm ERESOLVE on vite@8's optional esbuild peer range)
 COPY package.json ./
-RUN npm install --no-audit --no-fund
+RUN npm install --no-audit --no-fund --legacy-peer-deps
 
 # Copy source and build production bundle into /app/dist
 COPY index.html tsconfig.json vite.config.ts metadata.json ./
