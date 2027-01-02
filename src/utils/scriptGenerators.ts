@@ -2643,8 +2643,8 @@ if [ "$SKIP_PARTITION" -eq 0 ]; then
   echo "Partition 1: Ventoy (auto) + hidden ~32 MB VTOYEFI"
   echo "Partition 2: $LABEL (exFAT, 100% of reserved $RESERVE_MB MB, 0 GB unallocated)"
   echo "=================================================================="
-  read -r -p "Type 'YES WIPE $DISK' to continue: " CONFIRM
-  if [ "$CONFIRM" != "YES WIPE $DISK" ]; then
+  read -r -p "Erase $DISK and continue? [y/N]: " CONFIRM
+  if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
     echo "[ABORT] Confirmation did not match. No changes made."
     exit 1
   fi
@@ -2669,16 +2669,72 @@ if [ "$SKIP_PARTITION" -eq 0 ]; then
     exit 1
   fi
 
-  echo "[PHASE 2.1] Unmounting any mounted partitions on $DISK..."
-  for part in $(lsblk -ln -o PATH "$DISK" | tail -n +2); do
-    umount "$part" 2>/dev/null || true
-  done
+  unmount_disk_completely() {
+    local target="$1"
+    local mode="\${2:-tree}"
+    local attempt=0
+    local match_expr='($1 == d || $1 ~ ("^" d "[0-9p]"))'
+    [ "$mode" = "exact" ] && match_expr='($1 == d)'
+    while true; do
+      sync
+      mapfile -t ACTIVE_MNTS < <(awk -v d="$target" "$match_expr { print \\$1 }" /proc/mounts | sort -ru)
+      if [ "\${#ACTIVE_MNTS[@]}" -eq 0 ]; then
+        break
+      fi
+      for src in "\${ACTIVE_MNTS[@]}"; do
+        umount "$src" 2>/dev/null || {
+          if command -v udisksctl >/dev/null 2>&1; then
+            udisksctl unmount -b "$src" >/dev/null 2>&1 || true
+          fi
+          if awk -v s="$src" '$1 == s { f=1 } END { exit !f }' /proc/mounts; then
+            umount -f "$src" 2>/dev/null || true
+          fi
+        }
+      done
+      sleep 1
+      if ! awk -v d="$target" "$match_expr { f=1 } END { exit !f }" /proc/mounts; then
+        echo "[OK]  Cleanly unmounted $target."
+        break
+      fi
+      attempt=$((attempt + 1))
+      if [ "$attempt" -eq 2 ] && command -v fuser >/dev/null 2>&1; then
+        echo "[INFO] Closing processes holding open files on $target..."
+        for src in "\${ACTIVE_MNTS[@]}"; do
+          fuser -km "$src" >/dev/null 2>&1 || true
+        done
+        sleep 1
+        continue
+      fi
+      if [ "$attempt" -ge 3 ]; then
+        echo ""
+        echo "[WAIT] $target is still mounted/busy:"
+        awk -v d="$target" "$match_expr { print \\"       \\" \\$1 \\" -> \\" \\$2 }" /proc/mounts
+        echo "       Close any open File Manager window or terminal using this USB."
+        echo "       Retrying automatically every 2s... (Press 'q' + Enter to cancel)"
+        local key=""
+        if read -r -t 2 key 2>/dev/null && [ "\${key,,}" = "q" ]; then
+          echo "[ABORT] Cancelled by user."
+          exit 1
+        fi
+      fi
+    done
+  }
+
+  echo "[PHASE 2.1] Unmounting $DISK (whole disk and any partitions)..."
+  unmount_disk_completely "$DISK" tree
 
   echo "[PHASE 2.2] Installing Ventoy ($VENTOY_GPT_FLAG -r $RESERVE_MB MB) on $DISK..."
-  (
-    cd "$VENTOY_DIR"
-    bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK"
-  )
+  while true; do
+    unmount_disk_completely "$DISK" tree
+    if ( cd "$VENTOY_DIR" && bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK" ); then
+      break
+    fi
+    echo ""
+    echo "[WAIT] Ventoy2Disk.sh did not complete yet. Ensuring $DISK is unmounted before retry..."
+    unmount_disk_completely "$DISK" tree
+    read -r -p "Press Enter to retry Ventoy install, or type 'q' to cancel: " RETRY_ANS
+    [ "\${RETRY_ANS,,}" = "q" ] && { echo "[ABORT] Cancelled by user."; exit 1; }
+  done
 
   partprobe "$DISK" 2>/dev/null || true
   udevadm settle
@@ -2706,7 +2762,10 @@ if [ "$SKIP_PARTITION" -eq 0 ]; then
   fi
 
   echo "[PHASE 2.4] Formatting $NEW_PART as exFAT labeled '$LABEL'..."
+  unmount_disk_completely "$NEW_PART" exact
   mkfs.exfat -L "$LABEL" "$NEW_PART"
+  partprobe "$DISK" 2>/dev/null || true
+  udevadm trigger --subsystem-match=block 2>/dev/null || true
   udevadm settle
   sleep 2
 else
@@ -2717,12 +2776,27 @@ fi
 VENTOY_DEV="/dev/disk/by-label/Ventoy"
 AI_DEV="/dev/disk/by-label/$LABEL"
 
+for _i in $(seq 1 15); do
+  [ -e "$VENTOY_DEV" ] && [ -e "$AI_DEV" ] && break
+  udevadm trigger --subsystem-match=block 2>/dev/null || true
+  udevadm settle 2>/dev/null || true
+  sleep 1
+done
+
 [ -e "$VENTOY_DEV" ] || { echo "[ERROR] Could not find partition labeled 'Ventoy'. Run without --skip-partition first."; exit 1; }
 [ -e "$AI_DEV" ]     || { echo "[ERROR] Could not find partition labeled '$LABEL'. Format it as exFAT labeled '$LABEL' first."; exit 1; }
 
-# Unmount auto-mounted paths briefly so we have clean mount points
-umount "$VENTOY_DEV" 2>/dev/null || true
-umount "$AI_DEV" 2>/dev/null || true
+# Unmount auto-mounted paths cleanly so we have reliable mount points
+VENTOY_REAL="$(readlink -f "$VENTOY_DEV")"
+AI_REAL="$(readlink -f "$AI_DEV")"
+while awk -v d="$VENTOY_REAL" '$1 == d { f=1 } END { exit !f }' /proc/mounts; do
+  umount "$VENTOY_REAL" 2>/dev/null || { command -v udisksctl >/dev/null 2>&1 && udisksctl unmount -b "$VENTOY_REAL" >/dev/null 2>&1 || true; }
+  sleep 1
+done
+while awk -v d="$AI_REAL" '$1 == d { f=1 } END { exit !f }' /proc/mounts; do
+  umount "$AI_REAL" 2>/dev/null || { command -v udisksctl >/dev/null 2>&1 && udisksctl unmount -b "$AI_REAL" >/dev/null 2>&1 || true; }
+  sleep 1
+done
 
 VENTOY_MNT="$TMP_DIR/mnt_ventoy"
 AI_MNT="$TMP_DIR/mnt_ai"
@@ -2921,8 +2995,8 @@ if (-not $SkipPartition) {
     Write-Host "Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
     Write-Host "Partition 2: $Label (exFAT, 100% of reserved $ReserveMB MB, 0 GB unallocated)"
     Write-Host "==================================================================" -ForegroundColor Red
-    $confirm = Read-Host "Type 'YES WIPE DISK $DiskNumber' to continue"
-    if ($confirm -ne "YES WIPE DISK $DiskNumber") {
+    $confirm = Read-Host "Erase Disk $DiskNumber and continue? [y/N]"
+    if ($confirm -notmatch '^[Yy]$') {
         throw "ABORT: Confirmation did not match. No changes made."
     }
 
@@ -3618,8 +3692,8 @@ if [ "$SKIP_PARTITION" -eq 0 ]; then
   echo "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
   echo "  • Partition 2: $LABEL (exFAT, 100% of $RESERVE_MB MB reserve, 0 GB unallocated)"
   echo "================================================================"
-  read -r -p "Type 'YES WIPE $DISK' to begin: " CONFIRM
-  [ "$CONFIRM" = "YES WIPE $DISK" ] || { echo "[ABORT] Cancelled. No changes made."; exit 1; }
+  read -r -p "Erase $DISK and begin? [y/N]: " CONFIRM
+  [[ "$CONFIRM" =~ ^[Yy]$ ]] || { echo "[ABORT] Cancelled. No changes made."; exit 1; }
 
   # Download latest Ventoy if not already present (min 5 MB)
   VENTOY_DIR=""
@@ -3642,16 +3716,72 @@ for a in json.load(sys.stdin).get("assets", []):
   tar -xzf "$VENTOY_TAR" -C "$TMP_DIR"
   VENTOY_DIR="$(dirname "$(find "$TMP_DIR" -name 'Ventoy2Disk.sh' | head -n 1)")"
 
-  echo "[VENTOY] Unmounting any existing partitions on $DISK..."
-  for p in $(lsblk -ln -o PATH "$DISK" | tail -n +2); do
-    umount "$p" 2>/dev/null || true
-  done
+  unmount_disk_completely() {
+    local target="$1"
+    local mode="\${2:-tree}"
+    local attempt=0
+    local match_expr='($1 == d || $1 ~ ("^" d "[0-9p]"))'
+    [ "$mode" = "exact" ] && match_expr='($1 == d)'
+    while true; do
+      sync
+      mapfile -t ACTIVE_MNTS < <(awk -v d="$target" "$match_expr { print \\$1 }" /proc/mounts | sort -ru)
+      if [ "\${#ACTIVE_MNTS[@]}" -eq 0 ]; then
+        break
+      fi
+      for src in "\${ACTIVE_MNTS[@]}"; do
+        umount "$src" 2>/dev/null || {
+          if command -v udisksctl >/dev/null 2>&1; then
+            udisksctl unmount -b "$src" >/dev/null 2>&1 || true
+          fi
+          if awk -v s="$src" '$1 == s { f=1 } END { exit !f }' /proc/mounts; then
+            umount -f "$src" 2>/dev/null || true
+          fi
+        }
+      done
+      sleep 1
+      if ! awk -v d="$target" "$match_expr { f=1 } END { exit !f }" /proc/mounts; then
+        echo "[OK]  Cleanly unmounted $target."
+        break
+      fi
+      attempt=$((attempt + 1))
+      if [ "$attempt" -eq 2 ] && command -v fuser >/dev/null 2>&1; then
+        echo "[INFO] Closing processes holding open files on $target..."
+        for src in "\${ACTIVE_MNTS[@]}"; do
+          fuser -km "$src" >/dev/null 2>&1 || true
+        done
+        sleep 1
+        continue
+      fi
+      if [ "$attempt" -ge 3 ]; then
+        echo ""
+        echo "[WAIT] $target is still mounted/busy:"
+        awk -v d="$target" "$match_expr { print \\"       \\" \\$1 \\" -> \\" \\$2 }" /proc/mounts
+        echo "       Close any open File Manager window or terminal using this USB."
+        echo "       Retrying automatically every 2s... (Press 'q' + Enter to cancel)"
+        local key=""
+        if read -r -t 2 key 2>/dev/null && [ "\${key,,}" = "q" ]; then
+          echo "[ABORT] Cancelled by user."
+          exit 1
+        fi
+      fi
+    done
+  }
+
+  echo "[VENTOY] Unmounting $DISK (whole disk and any partitions)..."
+  unmount_disk_completely "$DISK" tree
 
   echo "[VENTOY] Installing Ventoy ($VENTOY_GPT_FLAG -r $RESERVE_MB MB) on $DISK..."
-  (
-    cd "$VENTOY_DIR"
-    bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK"
-  )
+  while true; do
+    unmount_disk_completely "$DISK" tree
+    if ( cd "$VENTOY_DIR" && bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK" ); then
+      break
+    fi
+    echo ""
+    echo "[WAIT] Ventoy2Disk.sh did not complete yet. Ensuring $DISK is unmounted before retry..."
+    unmount_disk_completely "$DISK" tree
+    read -r -p "Press Enter to retry Ventoy install, or type 'q' to cancel: " RETRY_ANS
+    [ "\${RETRY_ANS,,}" = "q" ] && { echo "[ABORT] Cancelled by user."; exit 1; }
+  done
 
   partprobe "$DISK" 2>/dev/null || true
   udevadm settle
@@ -3671,7 +3801,10 @@ for a in json.load(sys.stdin).get("assets", []):
   [ -n "$NEW_PART" ] || { echo "[ERROR] Could not locate new partition on $DISK."; exit 1; }
 
   echo "[FORMAT] Formatting $NEW_PART as exFAT labeled '$LABEL'..."
+  unmount_disk_completely "$NEW_PART" exact
   mkfs.exfat -L "$LABEL" "$NEW_PART"
+  partprobe "$DISK" 2>/dev/null || true
+  udevadm trigger --subsystem-match=block 2>/dev/null || true
   udevadm settle
   sleep 2
 else
@@ -3681,11 +3814,25 @@ fi
 # ---------- 3. Mount Both Partitions ----------
 VENTOY_DEV="/dev/disk/by-label/Ventoy"
 AI_DEV="/dev/disk/by-label/$LABEL"
+for _i in $(seq 1 15); do
+  [ -e "$VENTOY_DEV" ] && [ -e "$AI_DEV" ] && break
+  udevadm trigger --subsystem-match=block 2>/dev/null || true
+  udevadm settle 2>/dev/null || true
+  sleep 1
+done
 [ -e "$VENTOY_DEV" ] || { echo "[ERROR] Partition 'Ventoy' not found. Run without --skip-partition."; exit 1; }
 [ -e "$AI_DEV" ]     || { echo "[ERROR] Partition '$LABEL' not found. Run without --skip-partition."; exit 1; }
 
-umount "$VENTOY_DEV" 2>/dev/null || true
-umount "$AI_DEV" 2>/dev/null || true
+VENTOY_REAL="$(readlink -f "$VENTOY_DEV")"
+AI_REAL="$(readlink -f "$AI_DEV")"
+while awk -v d="$VENTOY_REAL" '$1 == d { f=1 } END { exit !f }' /proc/mounts; do
+  umount "$VENTOY_REAL" 2>/dev/null || { command -v udisksctl >/dev/null 2>&1 && udisksctl unmount -b "$VENTOY_REAL" >/dev/null 2>&1 || true; }
+  sleep 1
+done
+while awk -v d="$AI_REAL" '$1 == d { f=1 } END { exit !f }' /proc/mounts; do
+  umount "$AI_REAL" 2>/dev/null || { command -v udisksctl >/dev/null 2>&1 && udisksctl unmount -b "$AI_REAL" >/dev/null 2>&1 || true; }
+  sleep 1
+done
 VENTOY_MNT="$TMP_DIR/mnt_ventoy"
 AI_MNT="$TMP_DIR/mnt_ai"
 mkdir -p "$VENTOY_MNT" "$AI_MNT"
@@ -4224,8 +4371,8 @@ if (-not $SkipPartition) {
     Write-Host "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
     Write-Host "  • Partition 2: $Label (exFAT, 100% of $ReserveMB MB reserve, 0 GB unallocated)"
     Write-Host "================================================================" -ForegroundColor Red
-    $confirm = Read-Host "Type 'YES WIPE DISK $DiskNumber' to begin"
-    if ($confirm -ne "YES WIPE DISK $DiskNumber") { throw "ABORT: Cancelled." }
+    $confirm = Read-Host "Erase Disk $DiskNumber and begin? [y/N]"
+    if ($confirm -notmatch '^[Yy]$') { throw "ABORT: Cancelled." }
 
     $vZip = Find-Local -Patterns @("ventoy-*-windows.zip") -MinBytes 5000000
     if (-not $vZip) {
