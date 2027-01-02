@@ -331,6 +331,7 @@ export default function App() {
             type="button"
             onClick={handleDownloadZip}
             disabled={exportingZip}
+            title="Download standalone kit ZIP bundle (agent, GUI, launchers, KB playbooks)"
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
@@ -360,6 +361,7 @@ export default function App() {
               config={config}
               onUpdateConfig={handleUpdateConfig}
               math={math}
+              kbDocs={kbDocs}
               onOpenScripts={() => setSection('scripts')}
             />
           )}
@@ -373,6 +375,7 @@ export default function App() {
               enabledComponents={enabledIds}
               math={math}
               config={config}
+              onOpenPlanner={() => setSection('planner')}
             />
           )}
 
@@ -384,6 +387,7 @@ export default function App() {
               math={math}
               components={KIT_COMPONENTS}
               enabledIds={enabledIds}
+              kbDocs={kbDocs}
               onDownloadZip={handleDownloadZip}
               exportingZip={exportingZip}
             />

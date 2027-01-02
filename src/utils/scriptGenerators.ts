@@ -2430,6 +2430,16 @@ Selected Binaries & Models for ${config.volumeLabel} Partition
 --------------------------------------------------------------
 ${aiList || '  (none selected)'}
 
+Automated Setup Scripts (All-in-One)
+------------------------------------
+- Ubuntu / Linux:
+    Full auto setup:          sudo bash RescueDrive_Setup.sh
+    Update / keep partitions: sudo bash RescueDrive_Setup.sh --skip-partition
+- Windows PowerShell (Run as Administrator):
+    Full auto setup:          .\\RescueDrive_Setup.ps1
+    Update / keep partitions: .\\RescueDrive_Setup.ps1 -SkipPartition
+  (This ZIP also includes build_usb.sh / build_usb.ps1 if you prefer offline staging from already-downloaded files.)
+
 Pre-Flight Verification (Run Before Rebooting)
 ----------------------------------------------
 - Windows: Open PowerShell on ${config.volumeLabel} and run:  .\\verify_usb.ps1
@@ -2462,6 +2472,1934 @@ Safety Notes
 `;
 }
 
+export function generateBuildUsbSh(
+  config: ScriptConfig,
+  math: PartitionMath,
+  components: KitComponent[],
+  enabledIds: Record<string, boolean>,
+): string {
+  const gptFlag = config.partitionStyle === 'GPT' ? '-g ' : '';
+  const enabledModels = components.filter((c) => c.category === 'model' && enabledIds[c.id]);
+  const copySysrescue = Boolean(enabledIds['sysrescue']);
+  const copyHbcd = Boolean(enabledIds['hbcd']);
+  const copyWin11 = Boolean(enabledIds['win11_iso']);
+  const copyWin10 = Boolean(enabledIds['win10_iso']);
+  const copyMemtest = Boolean(enabledIds['memtest86plus']);
+  const expectWinPy = Boolean(enabledIds['win_python']);
+  const expectDismIso = Boolean(enabledIds['win11_dism_copy']);
+  const expectClamav = Boolean(enabledIds['clamav_db']);
+
+  const modelCopyLines = enabledModels
+    .map(
+      (m) => `copy_glob "$DOWNLOADS" "${m.shortLabel}" "$AI_MNT/models/${m.shortLabel}" "GGUF model (${m.shortLabel})"`,
+    )
+    .join('\n');
+
+  return `#!/usr/bin/env bash
+# ==============================================================================
+# RescueDrive Studio - Automated USB Builder (Ubuntu / Linux)
+# Automates Phase 2 (Ventoy + single exFAT ${config.volumeLabel} partition) & Phase 3 (staging + verify)
+#
+# Planned Drive Settings (from Drive Planner):
+#   Target Nominal Size : ${math.nominalGB} GB (~${math.usableGB} GiB usable)
+#   Partition Style     : ${config.partitionStyle}
+#   Reserved Space      : ${math.aiDataPreserveMB} MB  (100% formatted as ${config.volumeLabel}, 0 GB unallocated)
+#   Volume Label        : ${config.volumeLabel}
+#
+# Usage:
+#   Full build (Phases 2 + 3):  sudo bash build_usb.sh /dev/sdX
+#   Stage files only (Phase 3): sudo bash build_usb.sh --skip-partition
+#   Custom folders:             sudo bash build_usb.sh /dev/sdX --downloads ~/Downloads --ventoy-dir ~/Downloads/ventoy-1.1.00
+# ==============================================================================
+set -euo pipefail
+
+LABEL="${config.volumeLabel}"
+RESERVE_MB="${math.aiDataPreserveMB}"
+VENTOY_GPT_FLAG="${gptFlag.trim()}"
+DOWNLOADS="\${SUDO_USER:+$(eval echo "~$SUDO_USER")/Downloads}"
+DOWNLOADS="\${DOWNLOADS:-$HOME/Downloads}"
+VENTOY_DIR=""
+KIT_ZIP=""
+SKIP_PARTITION=0
+DISK=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --skip-partition) SKIP_PARTITION=1; shift ;;
+    --downloads)      DOWNLOADS="$2"; shift 2 ;;
+    --ventoy-dir)     VENTOY_DIR="$2"; shift 2 ;;
+    --kit-zip)        KIT_ZIP="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,16p' "\${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    /dev/*) DISK="$1"; shift ;;
+    *) echo "[ERROR] Unknown argument: $1"; exit 1 ;;
+  esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "[ERROR] Please run with sudo: sudo bash $0 $*"
+  exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+MISSING=()
+
+# Ensure required Linux utilities exist (auto-install on Ubuntu/Debian)
+need_cmd() { command -v "$1" >/dev/null 2>&1; }
+MISSING_PKGS=()
+need_cmd mkfs.exfat || MISSING_PKGS+=(exfatprogs)
+need_cmd unzip      || MISSING_PKGS+=(unzip)
+need_cmd parted     || MISSING_PKGS+=(parted)
+if [ \${#MISSING_PKGS[@]} -gt 0 ]; then
+  echo "[INFO] Installing required packages: \${MISSING_PKGS[*]}"
+  if need_cmd apt-get; then
+    apt-get update -y && apt-get install -y "\${MISSING_PKGS[@]}"
+  else
+    echo "[ERROR] Please install: \${MISSING_PKGS[*]}"
+    exit 1
+  fi
+fi
+
+# ---------- Cleanup handler ----------
+VENTOY_MNT=""
+AI_MNT=""
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  set +e
+  sync
+  [ -n "$VENTOY_MNT" ] && mountpoint -q "$VENTOY_MNT" && umount "$VENTOY_MNT"
+  [ -n "$AI_MNT" ] && mountpoint -q "$AI_MNT" && umount "$AI_MNT"
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+find_first() {
+  local dir="$1"; shift
+  local pat found
+  for pat in "$@"; do
+    found="$(find "$dir" -maxdepth 2 -type f -iname "$pat" 2>/dev/null | head -n 1 || true)"
+    if [ -n "$found" ]; then
+      echo "$found"
+      return 0
+    fi
+  done
+  return 1
+}
+
+copy_glob() {
+  local src_dir="$1"
+  local pattern="$2"
+  local dst="$3"
+  local desc="$4"
+  local match
+  if match="$(find_first "$src_dir" "$pattern")"; then
+    echo "[COPY] $desc -> $dst"
+    mkdir -p "$(dirname "$dst")"
+    cp -f "$match" "$dst"
+    return 0
+  else
+    echo "[MISS] $desc not found in $src_dir (pattern: $pattern)"
+    MISSING+=("$desc")
+    return 1
+  fi
+}
+
+# ---------- PHASE 2: Partition & Format ----------
+if [ "$SKIP_PARTITION" -eq 0 ]; then
+  if [ -z "$DISK" ]; then
+    echo "=== Available USB Drives ==="
+    lsblk -d -o NAME,PATH,SIZE,TRAN,MODEL | awk 'NR==1 || /usb/'
+    echo ""
+    read -r -p "Enter target USB device path (e.g. /dev/sdb): " DISK
+  fi
+
+  if [ ! -b "$DISK" ]; then
+    echo "[ERROR] '$DISK' is not a valid block device."
+    exit 1
+  fi
+
+  # Safety check 1: never wipe the disk hosting /
+  ROOT_SRC="$(findmnt -n -o SOURCE /)"
+  ROOT_DISK="/dev/$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null || basename "$ROOT_SRC")"
+  if [ "$DISK" = "$ROOT_DISK" ]; then
+    echo "[ABORT] $DISK hosts your root filesystem! Refusing to continue."
+    exit 1
+  fi
+
+  # Safety check 2: warn/block non-USB disks
+  TRAN="$(lsblk -dn -o TRAN "$DISK" | tr -d '[:space:]')"
+  if [ "$TRAN" != "usb" ]; then
+    echo "[ABORT] $DISK transport is '$TRAN' (expected 'usb'). Refusing to wipe a non-USB drive."
+    exit 1
+  fi
+
+  echo ""
+  echo "==================== WARNING: FULL DISK ERASE ===================="
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL "$DISK"
+  echo "------------------------------------------------------------------"
+  echo "Ventoy will ERASE ALL DATA on $DISK (${config.partitionStyle})."
+  echo "Partition 1: Ventoy (auto) + hidden ~32 MB VTOYEFI"
+  echo "Partition 2: $LABEL (exFAT, 100% of reserved $RESERVE_MB MB, 0 GB unallocated)"
+  echo "=================================================================="
+  read -r -p "Type 'YES WIPE $DISK' to continue: " CONFIRM
+  if [ "$CONFIRM" != "YES WIPE $DISK" ]; then
+    echo "[ABORT] Confirmation did not match. No changes made."
+    exit 1
+  fi
+
+  # Locate Ventoy2Disk.sh
+  if [ -z "$VENTOY_DIR" ]; then
+    VENTOY_SCRIPT="$(find "$DOWNLOADS" "$SCRIPT_DIR" -maxdepth 3 -type f -name 'Ventoy2Disk.sh' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$VENTOY_SCRIPT" ]; then
+      VENTOY_DIR="$(dirname "$VENTOY_SCRIPT")"
+    else
+      VENTOY_TAR="$(find_first "$DOWNLOADS" "ventoy-*-linux.tar.gz" || true)"
+      if [ -n "$VENTOY_TAR" ]; then
+        echo "[INFO] Extracting $VENTOY_TAR..."
+        tar -xzf "$VENTOY_TAR" -C "$TMP_DIR"
+        VENTOY_DIR="$(dirname "$(find "$TMP_DIR" -name 'Ventoy2Disk.sh' | head -n 1)")"
+      fi
+    fi
+  fi
+
+  if [ -z "$VENTOY_DIR" ] || [ ! -f "$VENTOY_DIR/Ventoy2Disk.sh" ]; then
+    echo "[ERROR] Ventoy2Disk.sh not found. Download ventoy-*-linux.tar.gz from https://github.com/ventoy/Ventoy/releases into $DOWNLOADS or pass --ventoy-dir."
+    exit 1
+  fi
+
+  echo "[PHASE 2.1] Unmounting any mounted partitions on $DISK..."
+  for part in $(lsblk -ln -o PATH "$DISK" | tail -n +2); do
+    umount "$part" 2>/dev/null || true
+  done
+
+  echo "[PHASE 2.2] Installing Ventoy ($VENTOY_GPT_FLAG -r $RESERVE_MB MB) on $DISK..."
+  (
+    cd "$VENTOY_DIR"
+    bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK"
+  )
+
+  partprobe "$DISK" 2>/dev/null || true
+  udevadm settle
+  sleep 2
+
+  echo "[PHASE 2.3] Creating Partition 2 using 100% of trailing free space..."
+  FREE_LINE="$(parted -sm "$DISK" unit MiB print free | awk -F: '$5 ~ /^free/{last=$0} END{print last}')"
+  if [ -z "$FREE_LINE" ]; then
+    echo "[ERROR] No trailing unallocated space found on $DISK after Ventoy install."
+    exit 1
+  fi
+  FREE_START="$(echo "$FREE_LINE" | awk -F: '{print $2}' | tr -d ';')"
+  FREE_END="$(echo "$FREE_LINE" | awk -F: '{print $3}' | tr -d ';')"
+  echo "[INFO] Allocating $FREE_START -> $FREE_END as ONE exFAT partition labeled $LABEL..."
+  parted -s "$DISK" mkpart primary "$FREE_START" "$FREE_END"
+
+  partprobe "$DISK" 2>/dev/null || true
+  udevadm settle
+  sleep 2
+
+  NEW_PART="$(lsblk -ln -o PATH,TYPE "$DISK" | awk '$2=="part"{p=$1} END{print p}')"
+  if [ -z "$NEW_PART" ]; then
+    echo "[ERROR] Could not detect newly created partition on $DISK."
+    exit 1
+  fi
+
+  echo "[PHASE 2.4] Formatting $NEW_PART as exFAT labeled '$LABEL'..."
+  mkfs.exfat -L "$LABEL" "$NEW_PART"
+  udevadm settle
+  sleep 2
+else
+  echo "[INFO] Skipping Phase 2 (--skip-partition). Using existing Ventoy & $LABEL partitions."
+fi
+
+# ---------- PHASE 3: Mount & Stage Files ----------
+VENTOY_DEV="/dev/disk/by-label/Ventoy"
+AI_DEV="/dev/disk/by-label/$LABEL"
+
+[ -e "$VENTOY_DEV" ] || { echo "[ERROR] Could not find partition labeled 'Ventoy'. Run without --skip-partition first."; exit 1; }
+[ -e "$AI_DEV" ]     || { echo "[ERROR] Could not find partition labeled '$LABEL'. Format it as exFAT labeled '$LABEL' first."; exit 1; }
+
+# Unmount auto-mounted paths briefly so we have clean mount points
+umount "$VENTOY_DEV" 2>/dev/null || true
+umount "$AI_DEV" 2>/dev/null || true
+
+VENTOY_MNT="$TMP_DIR/mnt_ventoy"
+AI_MNT="$TMP_DIR/mnt_ai"
+mkdir -p "$VENTOY_MNT" "$AI_MNT"
+mount "$VENTOY_DEV" "$VENTOY_MNT"
+mount "$AI_DEV" "$AI_MNT"
+
+echo ""
+echo "[PHASE 3.1] Copying bootable ISOs onto Ventoy partition..."
+${copySysrescue ? `copy_glob "$DOWNLOADS" "systemrescue*.iso" "$VENTOY_MNT/systemrescue-13.04-amd64.iso" "SystemRescue ISO" || true` : '# SystemRescue disabled'}
+${copyHbcd ? `copy_glob "$DOWNLOADS" "HBCD_PE*.iso" "$VENTOY_MNT/HBCD_PE_x64_v2.0.3.iso" "Hiren's BootCD PE ISO" || true` : "# Hiren's PE disabled"}
+${copyWin11 ? `copy_glob "$DOWNLOADS" "Win11*.iso" "$VENTOY_MNT/Win11_x64.iso" "Windows 11 ISO" || true` : '# Windows 11 ISO disabled'}
+${copyWin10 ? `copy_glob "$DOWNLOADS" "Win10*.iso" "$VENTOY_MNT/Win10_x64.iso" "Windows 10 ISO" || true` : '# Windows 10 ISO disabled'}
+${copyMemtest ? `
+if MT_ISO="$(find_first "$DOWNLOADS" "memtest*.iso" "mt86plus*.iso")"; then
+  echo "[COPY] MemTest86+ ISO -> $VENTOY_MNT/memtest86plus.iso"
+  cp -f "$MT_ISO" "$VENTOY_MNT/memtest86plus.iso"
+elif MT_ZIP="$(find_first "$DOWNLOADS" "memtest*.iso.zip" "mt86plus*.iso.zip")"; then
+  echo "[UNZIP] MemTest86+ ISO ZIP -> $VENTOY_MNT/memtest86plus.iso"
+  unzip -jo "$MT_ZIP" "*.iso" -d "$TMP_DIR/mt"
+  cp -f "$TMP_DIR/mt/"*.iso "$VENTOY_MNT/memtest86plus.iso"
+else
+  echo "[MISS] MemTest86+ Linux ISO not found in $DOWNLOADS"
+  MISSING+=("MemTest86+ Linux ISO")
+fi
+` : '# MemTest86+ disabled'}
+
+echo ""
+echo "[PHASE 3.2] Extracting RescueDrive kit onto $LABEL..."
+if [ -z "$KIT_ZIP" ]; then
+  KIT_ZIP="$(find_first "$DOWNLOADS" "\${LABEL}_RescueKit*.zip" "*RescueKit*.zip" || true)"
+fi
+if [ -n "$KIT_ZIP" ] && [ -f "$KIT_ZIP" ]; then
+  echo "[UNZIP] $KIT_ZIP -> $AI_MNT/"
+  unzip -o "$KIT_ZIP" -d "$AI_MNT" >/dev/null
+elif [ -f "$SCRIPT_DIR/agent/agent.py" ]; then
+  echo "[COPY] Copying kit files from $SCRIPT_DIR -> $AI_MNT/"
+  cp -rf "$SCRIPT_DIR"/* "$AI_MNT/"
+else
+  echo "[MISS] RescueKit ZIP not found in $DOWNLOADS (download from RescueDrive Studio top bar)"
+  MISSING+=("RescueKit ZIP")
+fi
+
+mkdir -p "$AI_MNT/bin" "$AI_MNT/models" "$AI_MNT/backups"
+
+echo ""
+echo "[PHASE 3.3] Staging llamafile runtime (Linux + WinPE .exe copy)..."
+if LLAMA_SRC="$(find_first "$DOWNLOADS" "llamafile-[0-9]*" "llamafile")"; then
+  cp -f "$LLAMA_SRC" "$AI_MNT/bin/llamafile"
+  cp -f "$LLAMA_SRC" "$AI_MNT/bin/llamafile.exe"
+  chmod +x "$AI_MNT/bin/llamafile" 2>/dev/null || true
+  echo "[OK]   Staged bin/llamafile and bin/llamafile.exe from $(basename "$LLAMA_SRC")"
+else
+  echo "[MISS] llamafile binary not found in $DOWNLOADS"
+  MISSING+=("llamafile binary")
+fi
+
+${expectWinPy ? `
+echo "[PHASE 3.4] Extracting Python Embeddable for WinPE..."
+if PY_ZIP="$(find_first "$DOWNLOADS" "python-*-embed-amd64.zip")"; then
+  mkdir -p "$AI_MNT/bin/win_python"
+  unzip -o "$PY_ZIP" -d "$AI_MNT/bin/win_python" >/dev/null
+  echo "[OK]   Extracted Python Embeddable -> bin/win_python/"
+else
+  echo "[MISS] python-3.13.12-embed-amd64.zip not found in $DOWNLOADS"
+  MISSING+=("Python Embeddable ZIP")
+fi
+` : '# Python Embeddable disabled in Drive Planner'}
+
+echo ""
+echo "[PHASE 3.5] Copying selected GGUF model(s) into $LABEL/models/..."
+${modelCopyLines || '# (no models selected)'}
+
+${expectDismIso ? `
+echo "[PHASE 3.6] Copying Win11 ISO into $LABEL/isos/ for offline DISM..."
+mkdir -p "$AI_MNT/isos"
+copy_glob "$DOWNLOADS" "Win11*.iso" "$AI_MNT/isos/Win11_x64.iso" "Win11 DISM ISO copy" || true
+` : '# Win11 DISM copy disabled'}
+
+${expectClamav ? `
+echo "[PHASE 3.7] Copying ClamAV signature database (.cvd)..."
+mkdir -p "$AI_MNT/db/clamav"
+for cvd in main.cvd daily.cvd bytecode.cvd; do
+  copy_glob "$DOWNLOADS" "$cvd" "$AI_MNT/db/clamav/$cvd" "ClamAV $cvd" || true
+done
+` : '# ClamAV DB disabled'}
+
+echo ""
+echo "[PHASE 3.8] Flushing disk buffers & running verify_usb.sh..."
+sync
+if [ -f "$AI_MNT/verify_usb.sh" ]; then
+  bash "$AI_MNT/verify_usb.sh" || true
+fi
+
+echo ""
+if [ \${#MISSING[@]} -eq 0 ]; then
+  echo "DONE: RescueDrive USB built and staged with zero missing files!"
+else
+  echo "DONE (with \${#MISSING[@]} missing file(s) not found in $DOWNLOADS):"
+  for m in "\${MISSING[@]}"; do echo "  - $m"; done
+  echo "Drop any missing files into $DOWNLOADS and re-run with --skip-partition."
+fi
+`;
+}
+
+export function generateBuildUsbPs1(
+  config: ScriptConfig,
+  math: PartitionMath,
+  components: KitComponent[],
+  enabledIds: Record<string, boolean>,
+): string {
+  const gptArg = config.partitionStyle === 'GPT' ? '/GPT' : '';
+  const enabledModels = components.filter((c) => c.category === 'model' && enabledIds[c.id]);
+  const copySysrescue = Boolean(enabledIds['sysrescue']);
+  const copyHbcd = Boolean(enabledIds['hbcd']);
+  const copyWin11 = Boolean(enabledIds['win11_iso']);
+  const copyWin10 = Boolean(enabledIds['win10_iso']);
+  const copyMemtest = Boolean(enabledIds['memtest86plus']);
+  const expectWinPy = Boolean(enabledIds['win_python']);
+  const expectDismIso = Boolean(enabledIds['win11_dism_copy']);
+  const expectClamav = Boolean(enabledIds['clamav_db']);
+
+  const modelCopyLines = enabledModels
+    .map(
+      (m) => `Copy-FirstMatch -Pattern "${m.shortLabel}" -Destination (Join-Path $AiRoot "models\\${m.shortLabel}") -Label "GGUF model (${m.shortLabel})"`,
+    )
+    .join('\n');
+
+  return `#Requires -RunAsAdministrator
+<#
+  RescueDrive Studio - Automated USB Builder (Windows PowerShell)
+  Automates Phase 2 (Ventoy2Disk CLI + single exFAT ${config.volumeLabel} partition) & Phase 3 (staging + verify)
+
+  Planned Drive Settings (from Drive Planner):
+    Target Nominal Size : ${math.nominalGB} GB (~${math.usableGB} GiB usable)
+    Partition Style     : ${config.partitionStyle}
+    Reserved Space      : ${math.aiDataPreserveMB} MB  (100% formatted as ${config.volumeLabel}, 0 GB unallocated)
+    Volume Label        : ${config.volumeLabel}
+
+  Usage:
+    Full build (Phases 2 + 3):  .\\build_usb.ps1 -DiskNumber 2
+    Stage files only (Phase 3): .\\build_usb.ps1 -SkipPartition
+    Custom Downloads folder:    .\\build_usb.ps1 -DiskNumber 2 -DownloadsDir "D:\\Downloads"
+#>
+param(
+    [int]$DiskNumber = -1,
+    [string]$DownloadsDir = "$env:USERPROFILE\\Downloads",
+    [string]$VentoyDir = "",
+    [string]$KitZip = "",
+    [switch]$SkipPartition
+)
+
+$ErrorActionPreference = "Stop"
+$Label = "${config.volumeLabel}"
+$ReserveMB = ${math.aiDataPreserveMB}
+$Missing = New-Object System.Collections.Generic.List[string]
+
+function Find-FirstFile([string[]]$Patterns) {
+    foreach ($p in $Patterns) {
+        $hit = Get-ChildItem -Path $DownloadsDir -Filter $p -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return $null
+}
+
+function Copy-FirstMatch([string]$Pattern, [string]$Destination, [string]$LabelText) {
+    $src = Find-FirstFile @($Pattern)
+    if ($src) {
+        Write-Host "[COPY] $LabelText -> $Destination" -ForegroundColor Cyan
+        $dir = Split-Path -Parent $Destination
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Copy-Item -Path $src -Destination $Destination -Force
+    } else {
+        Write-Host "[MISS] $LabelText not found in $DownloadsDir ($Pattern)" -ForegroundColor Yellow
+        $script:Missing.Add($LabelText)
+    }
+}
+
+# ---------- PHASE 2: Partition & Format ----------
+if (-not $SkipPartition) {
+    Write-Host "=== Available USB Disks ===" -ForegroundColor Cyan
+    Get-Disk | Where-Object { $_.BusType -eq 'USB' } | Format-Table Number, FriendlyName, @{n='Size(GB)';e={[math]::Round($_.Size/1GB,1)}}, PartitionStyle -AutoSize
+
+    if ($DiskNumber -lt 0) {
+        $DiskNumber = [int](Read-Host "Enter USB DiskNumber from the table above")
+    }
+
+    $disk = Get-Disk -Number $DiskNumber -ErrorAction Stop
+    if ($disk.BusType -ne 'USB') {
+        throw "ABORT: Disk $DiskNumber is BusType '$($disk.BusType)' (not USB). Refusing to wipe."
+    }
+
+    Write-Host ""
+    Write-Host "==================== WARNING: FULL DISK ERASE ====================" -ForegroundColor Red
+    Write-Host "Disk $DiskNumber : $($disk.FriendlyName) ($([math]::Round($disk.Size/1GB,1)) GB)"
+    Write-Host "Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
+    Write-Host "Partition 2: $Label (exFAT, 100% of reserved $ReserveMB MB, 0 GB unallocated)"
+    Write-Host "==================================================================" -ForegroundColor Red
+    $confirm = Read-Host "Type 'YES WIPE DISK $DiskNumber' to continue"
+    if ($confirm -ne "YES WIPE DISK $DiskNumber") {
+        throw "ABORT: Confirmation did not match. No changes made."
+    }
+
+    # Locate Ventoy2Disk.exe
+    if (-not $VentoyDir) {
+        $vExe = Find-FirstFile @("Ventoy2Disk.exe")
+        if (-not $vExe) {
+            $vZip = Find-FirstFile @("ventoy-*-windows.zip")
+            if ($vZip) {
+                $vTmp = Join-Path $env:TEMP "rescuedrive_ventoy"
+                if (Test-Path $vTmp) { Remove-Item $vTmp -Recurse -Force }
+                Expand-Archive -Path $vZip -DestinationPath $vTmp -Force
+                $vExe = (Get-ChildItem -Path $vTmp -Filter "Ventoy2Disk.exe" -Recurse | Select-Object -First 1).FullName
+            }
+        }
+        if ($vExe) { $VentoyDir = Split-Path -Parent $vExe }
+    }
+    if (-not $VentoyDir -or -not (Test-Path (Join-Path $VentoyDir "Ventoy2Disk.exe"))) {
+        throw "Ventoy2Disk.exe not found. Download ventoy-*-windows.zip from https://github.com/ventoy/Ventoy/releases into $DownloadsDir or pass -VentoyDir."
+    }
+
+    Write-Host "[PHASE 2.1] Running Ventoy2Disk CLI on Disk $DiskNumber..." -ForegroundColor Cyan
+    $vArgs = @("VTOYCLI", "/I", "/PhyDrive:$DiskNumber"${gptArg ? `, "${gptArg}"` : ''}, "/R:$ReserveMB")
+    $proc = Start-Process -FilePath (Join-Path $VentoyDir "Ventoy2Disk.exe") -ArgumentList $vArgs -WorkingDirectory $VentoyDir -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+        throw "Ventoy2Disk.exe exited with code $($proc.ExitCode)."
+    }
+
+    Start-Sleep -Seconds 3
+    Update-HostStorageCache
+
+    Write-Host "[PHASE 2.2] Creating Partition 2 using 100% of reserved unallocated space..." -ForegroundColor Cyan
+    $newPart = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter
+    Format-Volume -Partition $newPart -FileSystem exFAT -NewFileSystemLabel $Label -Confirm:$false | Out-Null
+    Start-Sleep -Seconds 2
+} else {
+    Write-Host "[INFO] Skipping Phase 2 (-SkipPartition). Using existing Ventoy & $Label volumes." -ForegroundColor Cyan
+}
+
+# ---------- PHASE 3: Stage Files ----------
+$VentoyVol = Get-Volume -FileSystemLabel "Ventoy" -ErrorAction SilentlyContinue
+$AiVol     = Get-Volume -FileSystemLabel $Label -ErrorAction SilentlyContinue
+if (-not $VentoyVol -or -not $VentoyVol.DriveLetter) { throw "Could not find mounted volume labeled 'Ventoy'." }
+if (-not $AiVol -or -not $AiVol.DriveLetter)         { throw "Could not find mounted volume labeled '$Label'." }
+
+$VentoyRoot = "$($VentoyVol.DriveLetter):\\"
+$AiRoot     = "$($AiVol.DriveLetter):\\"
+
+Write-Host ""
+Write-Host "[PHASE 3.1] Copying bootable ISOs onto $VentoyRoot ..." -ForegroundColor Cyan
+${copySysrescue ? `Copy-FirstMatch -Pattern "systemrescue*.iso" -Destination (Join-Path $VentoyRoot "systemrescue-13.04-amd64.iso") -LabelText "SystemRescue ISO"` : '# SystemRescue disabled'}
+${copyHbcd ? `Copy-FirstMatch -Pattern "HBCD_PE*.iso" -Destination (Join-Path $VentoyRoot "HBCD_PE_x64_v2.0.3.iso") -LabelText "Hiren's BootCD PE ISO"` : "# Hiren's PE disabled"}
+${copyWin11 ? `Copy-FirstMatch -Pattern "Win11*.iso" -Destination (Join-Path $VentoyRoot "Win11_x64.iso") -LabelText "Windows 11 ISO"` : '# Windows 11 ISO disabled'}
+${copyWin10 ? `Copy-FirstMatch -Pattern "Win10*.iso" -Destination (Join-Path $VentoyRoot "Win10_x64.iso") -LabelText "Windows 10 ISO"` : '# Windows 10 ISO disabled'}
+${copyMemtest ? `
+$mtIso = Find-FirstFile @("memtest*.iso", "mt86plus*.iso")
+if ($mtIso) {
+    Write-Host "[COPY] MemTest86+ ISO -> $VentoyRoot\\memtest86plus.iso" -ForegroundColor Cyan
+    Copy-Item -Path $mtIso -Destination (Join-Path $VentoyRoot "memtest86plus.iso") -Force
+} else {
+    $mtZip = Find-FirstFile @("memtest*.iso.zip", "mt86plus*.iso.zip")
+    if ($mtZip) {
+        $mtTmp = Join-Path $env:TEMP "rescuedrive_mt"
+        if (Test-Path $mtTmp) { Remove-Item $mtTmp -Recurse -Force }
+        Expand-Archive -Path $mtZip -DestinationPath $mtTmp -Force
+        $extractedIso = (Get-ChildItem -Path $mtTmp -Filter "*.iso" -Recurse | Select-Object -First 1).FullName
+        Copy-Item -Path $extractedIso -Destination (Join-Path $VentoyRoot "memtest86plus.iso") -Force
+    } else {
+        Write-Host "[MISS] MemTest86+ Linux ISO not found in $DownloadsDir" -ForegroundColor Yellow
+        $Missing.Add("MemTest86+ Linux ISO")
+    }
+}
+` : '# MemTest86+ disabled'}
+
+Write-Host ""
+Write-Host "[PHASE 3.2] Extracting RescueDrive kit onto $AiRoot ..." -ForegroundColor Cyan
+if (-not $KitZip) { $KitZip = Find-FirstFile @("\${Label}_RescueKit*.zip", "*RescueKit*.zip") }
+if ($KitZip -and (Test-Path $KitZip)) {
+    Expand-Archive -Path $KitZip -DestinationPath $AiRoot -Force
+} elseif (Test-Path (Join-Path $PSScriptRoot "agent\\agent.py")) {
+    Copy-Item -Path (Join-Path $PSScriptRoot "*") -Destination $AiRoot -Recurse -Force
+} else {
+    Write-Host "[MISS] RescueKit ZIP not found in $DownloadsDir" -ForegroundColor Yellow
+    $Missing.Add("RescueKit ZIP")
+}
+
+New-Item -ItemType Directory -Path (Join-Path $AiRoot "bin"), (Join-Path $AiRoot "models"), (Join-Path $AiRoot "backups") -Force | Out-Null
+
+Write-Host "[PHASE 3.3] Staging llamafile runtime (Linux + WinPE .exe copy)..." -ForegroundColor Cyan
+$llama = Find-FirstFile @("llamafile-[0-9]*", "llamafile")
+if ($llama) {
+    Copy-Item -Path $llama -Destination (Join-Path $AiRoot "bin\\llamafile") -Force
+    Copy-Item -Path $llama -Destination (Join-Path $AiRoot "bin\\llamafile.exe") -Force
+} else {
+    Write-Host "[MISS] llamafile binary not found in $DownloadsDir" -ForegroundColor Yellow
+    $Missing.Add("llamafile binary")
+}
+
+${expectWinPy ? `
+Write-Host "[PHASE 3.4] Extracting Python Embeddable for WinPE..." -ForegroundColor Cyan
+$pyZip = Find-FirstFile @("python-*-embed-amd64.zip")
+if ($pyZip) {
+    $pyDst = Join-Path $AiRoot "bin\\win_python"
+    New-Item -ItemType Directory -Path $pyDst -Force | Out-Null
+    Expand-Archive -Path $pyZip -DestinationPath $pyDst -Force
+} else {
+    Write-Host "[MISS] python-3.13.12-embed-amd64.zip not found in $DownloadsDir" -ForegroundColor Yellow
+    $Missing.Add("Python Embeddable ZIP")
+}
+` : '# Python Embeddable disabled'}
+
+Write-Host "[PHASE 3.5] Copying selected GGUF model(s)..." -ForegroundColor Cyan
+${modelCopyLines || '# (no models selected)'}
+
+${expectDismIso ? `
+Write-Host "[PHASE 3.6] Copying Win11 ISO for offline DISM..." -ForegroundColor Cyan
+Copy-FirstMatch -Pattern "Win11*.iso" -Destination (Join-Path $AiRoot "isos\\Win11_x64.iso") -LabelText "Win11 DISM ISO copy"
+` : '# Win11 DISM copy disabled'}
+
+${expectClamav ? `
+Write-Host "[PHASE 3.7] Copying ClamAV signature database..." -ForegroundColor Cyan
+foreach ($cvd in @("main.cvd", "daily.cvd", "bytecode.cvd")) {
+    Copy-FirstMatch -Pattern $cvd -Destination (Join-Path $AiRoot "db\\clamav\\$cvd") -LabelText "ClamAV $cvd"
+}
+` : '# ClamAV DB disabled'}
+
+Write-Host ""
+Write-Host "[PHASE 3.8] Running verify_usb.ps1 pre-flight check..." -ForegroundColor Cyan
+$verify = Join-Path $AiRoot "verify_usb.ps1"
+if (Test-Path $verify) { & $verify }
+
+Write-Host ""
+if ($Missing.Count -eq 0) {
+    Write-Host "DONE: RescueDrive USB built and staged with zero missing files!" -ForegroundColor Green
+} else {
+    Write-Host "DONE with $($Missing.Count) missing file(s):" -ForegroundColor Yellow
+    foreach ($m in $Missing) { Write-Host "  - $m" -ForegroundColor Yellow }
+    Write-Host "Drop missing files into $DownloadsDir and re-run with -SkipPartition."
+}
+`;
+}
+
+export const BROWSER_GATED_COMPONENT_IDS = new Set([
+  'hbcd',
+  'win11_iso',
+  'win10_iso',
+  'win11_dism_copy',
+  'clamav_db',
+]);
+
+function toBase64Utf8(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function getHfRepoFromUrl(sourceUrl: string): string | null {
+  const match = sourceUrl.match(/^https:\/\/huggingface\.co\/([^/]+\/[^/]+)/);
+  return match ? match[1] : null;
+}
+
+function buildEmbeddedKitFiles(
+  config: ScriptConfig,
+  math: PartitionMath,
+  components: KitComponent[],
+  enabledIds: Record<string, boolean>,
+  kbDocs: KbDocument[],
+): Array<{ relPath: string; b64: string; executable?: boolean }> {
+  const enabledModels = components
+    .filter((c) => c.category === 'model' && enabledIds[c.id])
+    .map((c) => ({
+      filename: c.shortLabel,
+      sizeGB: c.sizeGB,
+      bestFor: c.recommendedFor,
+      description: c.description,
+    }));
+
+  const entries: Array<{ relPath: string; b64: string; executable?: boolean }> = [
+    { relPath: 'launch.sh', b64: toBase64Utf8(generateLaunchSh(config).replace(/\r\n/g, '\n')), executable: true },
+    { relPath: 'launch.bat', b64: toBase64Utf8(generateLaunchBat(config).replace(/\r?\n/g, '\r\n')) },
+    {
+      relPath: 'verify_usb.sh',
+      b64: toBase64Utf8(generateVerifyUsbSh(config, components, enabledIds).replace(/\r\n/g, '\n')),
+      executable: true,
+    },
+    {
+      relPath: 'verify_usb.ps1',
+      b64: toBase64Utf8(generateVerifyUsbPs1(config, components, enabledIds).replace(/\r?\n/g, '\r\n')),
+    },
+    { relPath: 'agent/agent.py', b64: toBase64Utf8(generateAgentPy(config).replace(/\r\n/g, '\n')) },
+    { relPath: 'agent/gui.html', b64: toBase64Utf8(generateAgentGuiHtml(config, enabledModels).replace(/\r\n/g, '\n')) },
+    {
+      relPath: 'START_HERE.txt',
+      b64: toBase64Utf8(generateStartHereTxt(config, math, components, enabledIds).replace(/\r?\n/g, '\r\n')),
+    },
+    {
+      relPath: 'backups/README.txt',
+      b64: toBase64Utf8(
+        'agent.py automatically stores session audit logs, timestamped Windows Registry hive backups, user folder backups, and ddrescue images here.\r\n',
+      ),
+    },
+  ];
+
+  for (const doc of kbDocs) {
+    const safeName = doc.filename.endsWith('.md') ? doc.filename : `${doc.filename}.md`;
+    entries.push({
+      relPath: `agent/kb/${safeName}`,
+      b64: toBase64Utf8(doc.content.replace(/\r\n/g, '\n')),
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Self-contained Ubuntu / Linux end-to-end USB provisioner.
+ * Embeds the entire RescueDrive kit in Base64, downloads Ventoy, llamafile, SystemRescue,
+ * MemTest86+, Python Embeddable, and every selected Hugging Face GGUF model directly,
+ * partitions & formats the USB drive, and runs verify_usb.sh automatically.
+ */
+export function generateAutoSetupSh(
+  config: ScriptConfig,
+  math: PartitionMath,
+  components: KitComponent[],
+  enabledIds: Record<string, boolean>,
+  kbDocs: KbDocument[],
+): string {
+  const gptFlag = config.partitionStyle === 'GPT' ? '-g' : '';
+  const embedded = buildEmbeddedKitFiles(config, math, components, enabledIds, kbDocs);
+  const enabledModels = components.filter((c) => c.category === 'model' && enabledIds[c.id]);
+
+  const copySysrescue = Boolean(enabledIds['sysrescue']);
+  const copyHbcd = Boolean(enabledIds['hbcd']);
+  const copyWin11 = Boolean(enabledIds['win11_iso']);
+  const copyWin10 = Boolean(enabledIds['win10_iso']);
+  const copyMemtest = Boolean(enabledIds['memtest86plus']);
+  const expectWinPy = Boolean(enabledIds['win_python']);
+  const expectDismIso = Boolean(enabledIds['win11_dism_copy']);
+  const expectClamav = Boolean(enabledIds['clamav_db']);
+  const useFullLlamafile = Boolean(enabledIds['llamafile_full']);
+
+  const embeddedWriteLines = embedded
+    .map((f) => {
+      const chmodLine = f.executable ? `\nchmod +x "$AI_MNT/${f.relPath}" 2>/dev/null || true` : '';
+      return `write_b64 "$AI_MNT/${f.relPath}" <<'__RD_B64__'\n${f.b64}\n__RD_B64__${chmodLine}`;
+    })
+    .join('\n');
+
+  const modelDownloadLines = enabledModels
+    .map((m) => {
+      const repo = getHfRepoFromUrl(m.sourceUrl) ?? '';
+      return `download_hf_gguf "${repo}" "${m.shortLabel}" "$AI_MNT/models/${m.shortLabel}" "${m.name}"`;
+    })
+    .join('\n');
+
+  const modelAuditLines = enabledModels
+    .map((m) => `check_tool_status "${m.name}" "auto" 500000000 "A:models/${m.shortLabel}" "${m.shortLabel}"`)
+    .join('\n');
+
+  return `#!/usr/bin/env bash
+# ==============================================================================
+# RescueDrive Studio - All-in-One Auto-Installer (Ubuntu / Linux)
+#
+# Does EVERYTHING in one run:
+#   1. Validates what tools/ISOs/models are already downloaded (skips valid files, flags partial/corrupt)
+#   2. Installs required tools (exfatprogs, unzip, parted, curl, python3)
+#   3. Downloads & unzips latest Ventoy from GitHub (skippable with --skip-partition)
+#   4. Installs Ventoy (${config.partitionStyle}) with exact ${math.aiDataPreserveMB} MB reserved space
+#   5. Creates & formats Partition 2 (${config.volumeLabel}, exFAT, 100% of reserve, 0 GB unallocated)
+#   6. Unpacks the FULL RescueDrive kit embedded inside this script (no separate ZIP needed!)
+#   7. Downloads SystemRescue 13.04, MemTest86+, llamafile, Python Embed, and all selected LLMs
+#   8. Picks up any browser-gated ISOs (Hiren's PE, Windows ISOs, ClamAV) already in Downloads or guided inline
+#   9. Runs verify_usb.sh automatically
+#
+# Usage:
+#   Check existing downloads:    bash RescueDrive_Setup.sh --check-only
+#   Full automatic setup:        sudo bash RescueDrive_Setup.sh
+#   Pass disk directly:          sudo bash RescueDrive_Setup.sh /dev/sdX
+#   Already partitioned USB:     sudo bash RescueDrive_Setup.sh --skip-partition
+#   Custom Downloads cache dir:  sudo bash RescueDrive_Setup.sh --downloads ~/Downloads
+# ==============================================================================
+set -euo pipefail
+
+LABEL="${config.volumeLabel}"
+RESERVE_MB="${math.aiDataPreserveMB}"
+VENTOY_GPT_FLAG="${gptFlag}"
+LLAMAFILE_VARIANT="${useFullLlamafile ? 'full' : 'thin'}"
+SYSRESCUE_URL="https://sourceforge.net/projects/systemrescuecd/files/sysresccd-x86/13.04/systemrescue-13.04-amd64.iso/download"
+SYSRESCUE_SHA256="0bceef177de6a39b7088a2625ab9100b953470d02948a03fe81f5ee9dba68938"
+WINPY_URL="https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip"
+
+USER_HOME="\${SUDO_USER:+$(eval echo "~$SUDO_USER")}"
+USER_HOME="\${USER_HOME:-$HOME}"
+DOWNLOADS="$USER_HOME/Downloads"
+SKIP_PARTITION=0
+CHECK_ONLY=0
+DISK=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --skip-partition) SKIP_PARTITION=1; shift ;;
+    --check-only)     CHECK_ONLY=1; shift ;;
+    --downloads)      DOWNLOADS="$2"; shift 2 ;;
+    -h|--help)        sed -n '2,22p' "\${BASH_SOURCE[0]}"; exit 0 ;;
+    /dev/*)           DISK="$1"; shift ;;
+    *)                echo "[ERROR] Unknown option: $1"; exit 1 ;;
+  esac
+done
+
+if [ "$CHECK_ONLY" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+  echo "[INFO] Elevating with sudo..."
+  exec sudo bash "$0" "$@"
+fi
+
+mkdir -p "$DOWNLOADS"
+MISSING_MANUAL=()
+
+echo "================================================================"
+echo "  RescueDrive All-in-One Auto-Installer (${math.nominalGB} GB · ${config.partitionStyle} · ${config.volumeLabel})"
+echo "================================================================"
+
+format_bytes() {
+  local bytes="\${1:-0}"
+  if [ "$bytes" -ge 1048576 ]; then
+    echo "$((bytes / 1048576)) MB"
+  else
+    echo "$((bytes / 1024)) KB"
+  fi
+}
+
+# Finds the first complete local file matching any pattern (ignores partial/browser temp files).
+# Optional first arg: minimum valid file size in bytes.
+find_local() {
+  local min_bytes=0
+  if [[ "\${1:-}" =~ ^[0-9]+$ ]]; then
+    min_bytes="$1"
+    shift
+  fi
+  local pat found sz
+  for pat in "$@"; do
+    while IFS= read -r found; do
+      [ -n "$found" ] || continue
+      sz="$(wc -c < "$found" 2>/dev/null | tr -d ' ' || echo 0)"
+      if [ "\${sz:-0}" -ge "$min_bytes" ]; then
+        echo "$found"
+        return 0
+      fi
+    done < <(find "$DOWNLOADS" -maxdepth 2 -type f -iname "$pat" ! -iname "*.part" ! -iname "*.crdownload" ! -iname "*.tmp" ! -iname "*.aria2" ! -iname "*.partial" 2>/dev/null || true)
+  done
+  return 1
+}
+
+has_partial_local() {
+  local pat found
+  for pat in "$@"; do
+    found="$(find "$DOWNLOADS" -maxdepth 2 -type f \\( -iname "\${pat}.part" -o -iname "\${pat}.crdownload" -o -iname "\${pat}.tmp" -o -iname "\${pat}.aria2" -o -iname "\${pat}.partial" \\) 2>/dev/null | head -n 1 || true)"
+    if [ -n "$found" ]; then
+      echo "$found"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ---------- Pre-Flight Validation: Check Already-Downloaded Tools ----------
+AUDIT_ON_USB=0
+AUDIT_CACHED=0
+AUDIT_PARTIAL=0
+AUDIT_AUTO=0
+AUDIT_GUIDED=0
+AUDIT_VENTOY_MNT=""
+AUDIT_AI_MNT=""
+CHECK_USB_STATE=0
+
+if [ "$SKIP_PARTITION" -eq 1 ] || [ "$CHECK_ONLY" -eq 1 ]; then
+  CHECK_USB_STATE=1
+  if [ -e "/dev/disk/by-label/Ventoy" ]; then
+    AUDIT_VENTOY_MNT="$(findmnt -rn -S "/dev/disk/by-label/Ventoy" -o TARGET 2>/dev/null | head -n 1 || true)"
+  fi
+  if [ -e "/dev/disk/by-label/$LABEL" ]; then
+    AUDIT_AI_MNT="$(findmnt -rn -S "/dev/disk/by-label/$LABEL" -o TARGET 2>/dev/null | head -n 1 || true)"
+  fi
+fi
+
+check_tool_status() {
+  local label="$1"
+  local mode="$2"
+  local min_bytes="$3"
+  local usb_rel="$4"
+  shift 4
+  local patterns=("$@")
+
+  if [ "$CHECK_USB_STATE" -eq 1 ] && [ -n "$usb_rel" ]; then
+    local root_key="\${usb_rel%%:*}"
+    local rel_path="\${usb_rel#*:}"
+    local full_usb=""
+    if [ "$root_key" = "V" ] && [ -n "$AUDIT_VENTOY_MNT" ]; then
+      full_usb="$AUDIT_VENTOY_MNT/$rel_path"
+    elif [ "$root_key" = "A" ] && [ -n "$AUDIT_AI_MNT" ]; then
+      full_usb="$AUDIT_AI_MNT/$rel_path"
+    fi
+    if [ -n "$full_usb" ] && [ -f "$full_usb" ]; then
+      local usz
+      usz="$(wc -c < "$full_usb" 2>/dev/null | tr -d ' ' || echo 0)"
+      if [ "\${usz:-0}" -ge "$min_bytes" ]; then
+        AUDIT_ON_USB=$((AUDIT_ON_USB + 1))
+        printf "  [ON USB]   %-34s %s\\n" "$label" "$(format_bytes "$usz")"
+        return 0
+      fi
+    fi
+  fi
+
+  local partial_hit=""
+  if partial_hit="$(has_partial_local "\${patterns[@]}")"; then
+    AUDIT_PARTIAL=$((AUDIT_PARTIAL + 1))
+    printf "  [PARTIAL]  %-34s in progress: %s\\n" "$label" "$(basename "$partial_hit")"
+    return 0
+  fi
+
+  local local_hit=""
+  if local_hit="$(find_local "$min_bytes" "\${patterns[@]}")"; then
+    local lsz
+    lsz="$(wc -c < "$local_hit" 2>/dev/null | tr -d ' ' || echo 0)"
+    AUDIT_CACHED=$((AUDIT_CACHED + 1))
+    printf "  [CACHED]   %-34s %s (%s)\\n" "$label" "$(basename "$local_hit")" "$(format_bytes "$lsz")"
+    return 0
+  fi
+
+  local small_hit=""
+  if small_hit="$(find_local 0 "\${patterns[@]}")"; then
+    local ssz
+    ssz="$(wc -c < "$small_hit" 2>/dev/null | tr -d ' ' || echo 0)"
+    AUDIT_PARTIAL=$((AUDIT_PARTIAL + 1))
+    printf "  [INVALID]  %-34s too small (%s < %s): %s\\n" "$label" "$(format_bytes "$ssz")" "$(format_bytes "$min_bytes")" "$(basename "$small_hit")"
+    return 0
+  fi
+
+  if [ "$mode" = "guided" ]; then
+    AUDIT_GUIDED=$((AUDIT_GUIDED + 1))
+    printf "  [GUIDED]   %-34s missing (will open browser & auto-copy)\\n" "$label"
+  else
+    AUDIT_AUTO=$((AUDIT_AUTO + 1))
+    printf "  [AUTO-DL]  %-34s missing (will download automatically)\\n" "$label"
+  fi
+}
+
+run_download_audit() {
+  echo ""
+  echo "=== Pre-Flight Download Validation ==="
+  echo "Scanning cache folder: $DOWNLOADS"
+  if [ "$CHECK_USB_STATE" -eq 1 ]; then
+    if [ -n "$AUDIT_VENTOY_MNT" ] || [ -n "$AUDIT_AI_MNT" ]; then
+      echo "Scanning mounted USB:  Ventoy=\${AUDIT_VENTOY_MNT:-not mounted} | $LABEL=\${AUDIT_AI_MNT:-not mounted}"
+    else
+      echo "Mounted USB note:      Ventoy/$LABEL not currently mounted (USB check runs after mounting)"
+    fi
+  else
+    echo "Mode:                  Fresh USB wipe (checking $DOWNLOADS cache only)"
+  fi
+  echo "----------------------------------------------------------------"
+
+  if [ "$SKIP_PARTITION" -eq 0 ]; then
+    check_tool_status "Ventoy installer (Linux)" "auto" 5000000 "" "ventoy-*-linux.tar.gz"
+  fi
+  ${copySysrescue ? 'check_tool_status "SystemRescue 13.04 ISO" "auto" 1000000000 "V:systemrescue-13.04-amd64.iso" "systemrescue*.iso"' : ''}
+  ${copyMemtest ? 'check_tool_status "MemTest86+ ISO" "auto" 1000000 "V:memtest86plus.iso" "memtest*.iso" "mt86plus*.iso" "memtest*.iso.zip" "mt86plus*.iso.zip"' : ''}
+  ${copyHbcd ? 'check_tool_status "Hiren\x27s BootCD PE x64 ISO" "guided" 2000000000 "V:HBCD_PE_x64_v2.0.3.iso" "HBCD_PE*.iso"' : ''}
+  ${copyWin11 ? 'check_tool_status "Windows 11 x64 ISO" "guided" 3000000000 "V:Win11_x64.iso" "Win11*.iso"' : ''}
+  ${copyWin10 ? 'check_tool_status "Windows 10 x64 ISO" "guided" 3000000000 "V:Win10_x64.iso" "Win10*.iso"' : ''}
+  check_tool_status "llamafile runtime" "auto" 20000000 "A:bin/llamafile" "llamafile-[0-9]*" "llamafile"
+  ${expectWinPy ? 'check_tool_status "Python 3.13.12 Embed (Win)" "auto" 5000000 "A:bin/win_python/python.exe" "python-3.13.12-embed-amd64.zip" "python-*-embed-amd64.zip"' : ''}
+  ${expectClamav ? `check_tool_status "ClamAV main.cvd" "guided" 100000 "A:db/clamav/main.cvd" "main.cvd"
+  check_tool_status "ClamAV daily.cvd" "guided" 100000 "A:db/clamav/daily.cvd" "daily.cvd"
+  check_tool_status "ClamAV bytecode.cvd" "guided" 100000 "A:db/clamav/bytecode.cvd" "bytecode.cvd"` : ''}
+  ${modelAuditLines}
+
+  echo "----------------------------------------------------------------"
+  echo "Summary: $AUDIT_ON_USB on USB · $AUDIT_CACHED cached locally · $AUDIT_PARTIAL partial/invalid · $AUDIT_AUTO to auto-download · $AUDIT_GUIDED auto-guided"
+  if [ "$AUDIT_PARTIAL" -gt 0 ]; then
+    echo "[NOTE] Partial or too-small files above will be ignored and re-fetched cleanly."
+  fi
+}
+
+run_download_audit
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+  echo ""
+  echo "[CHECK-ONLY] Validation finished. No packages installed, no files downloaded, no disks modified."
+  exit 0
+fi
+
+# ---------- 1. Auto-install required system utilities ----------
+MISSING_PKGS=()
+command -v mkfs.exfat >/dev/null 2>&1 || MISSING_PKGS+=(exfatprogs)
+command -v unzip      >/dev/null 2>&1 || MISSING_PKGS+=(unzip)
+command -v parted     >/dev/null 2>&1 || MISSING_PKGS+=(parted)
+command -v curl       >/dev/null 2>&1 || MISSING_PKGS+=(curl)
+command -v python3    >/dev/null 2>&1 || MISSING_PKGS+=(python3)
+if [ \${#MISSING_PKGS[@]} -gt 0 ]; then
+  echo "[SETUP] Installing missing packages: \${MISSING_PKGS[*]}"
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -y && apt-get install -y "\${MISSING_PKGS[@]}"
+  else
+    echo "[ERROR] Please install: \${MISSING_PKGS[*]}"
+    exit 1
+  fi
+fi
+
+# ---------- Cleanup trap ----------
+VENTOY_MNT=""
+AI_MNT=""
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  set +e
+  sync
+  [ -n "$VENTOY_MNT" ] && mountpoint -q "$VENTOY_MNT" && umount "$VENTOY_MNT"
+  [ -n "$AI_MNT" ] && mountpoint -q "$AI_MNT" && umount "$AI_MNT"
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+download_resumable() {
+  local url="$1" dst="$2" desc="$3"
+  echo "[DOWNLOAD] $desc"
+  echo "           $url"
+  curl -fSL --retry 3 --retry-delay 2 -C - -A "RescueDrive-Setup/1.0" -o "$dst" "$url"
+}
+
+write_b64() {
+  local dst="$1"
+  mkdir -p "$(dirname "$dst")"
+  base64 -d > "$dst"
+}
+
+open_browser() {
+  local url="$1"
+  if [ -n "\${SUDO_USER:-}" ] && command -v xdg-open >/dev/null 2>&1; then
+    local uid
+    uid="$(id -u "$SUDO_USER" 2>/dev/null || echo "")"
+    sudo -u "$SUDO_USER" env DISPLAY="\${DISPLAY:-:0}" WAYLAND_DISPLAY="\${WAYLAND_DISPLAY:-}" DBUS_SESSION_BUS_ADDRESS="\${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/\${uid}/bus}" xdg-open "$url" >/dev/null 2>&1 &
+  elif command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url" >/dev/null 2>&1 &
+  elif command -v open >/dev/null 2>&1; then
+    open "$url" >/dev/null 2>&1 &
+  fi
+}
+
+# Watches $DOWNLOADS for a completed matching file (ignoring browser temp files)
+# and copies it directly onto the USB the moment the download finishes.
+wait_and_copy_browser_download() {
+  local label="$1"
+  local url="$2"
+  local pattern="$3"
+  local min_bytes="$4"
+  local dst="$5"
+  local extra_dst="\${6:-}"
+
+  if [ -f "$dst" ] && [ "$(wc -c < "$dst" | tr -d ' ')" -ge "$min_bytes" ]; then
+    echo "[SKIP] $label already on USB."
+    if [ -n "$extra_dst" ] && [ ! -f "$extra_dst" ]; then
+      echo "[COPY] Mirroring $dst -> $extra_dst"
+      mkdir -p "$(dirname "$extra_dst")" && cp -f "$dst" "$extra_dst"
+    fi
+    return 0
+  fi
+
+  local found=""
+  if found="$(find_local "$min_bytes" "$pattern")"; then
+    echo "[COPY] Found $found -> $dst"
+    mkdir -p "$(dirname "$dst")"
+    cp -f "$found" "$dst"
+    [ -n "$extra_dst" ] && mkdir -p "$(dirname "$extra_dst")" && cp -f "$found" "$extra_dst"
+    return 0
+  fi
+
+  echo ""
+  echo "----------------------------------------------------------------"
+  echo "[GUIDED STEP] $label"
+  echo "  Opening browser: $url"
+  echo "  Just click Download in your browser — this script is watching"
+  echo "  $DOWNLOADS and will automatically copy the file to your USB"
+  echo "  the moment it finishes! (Press 's' + Enter to skip this item.)"
+  echo "----------------------------------------------------------------"
+  open_browser "$url"
+
+  local prev_size=0
+  local stable=0
+  local skip_key=""
+  while true; do
+    if read -r -t 2 skip_key 2>/dev/null; then
+      if [ "\${skip_key,,}" = "s" ]; then
+        echo "[SKIP] Skipped $label by user request."
+        MISSING_MANUAL+=("$label -> $url")
+        return 1
+      fi
+    fi
+
+    # Skip while any browser partial download exists matching pattern
+    if has_partial_local "$pattern" >/dev/null 2>&1; then
+      printf "\\r[WAIT] Browser download in progress for %s... " "$label"
+      stable=0
+      continue
+    fi
+
+    found="$(find_local "$min_bytes" "$pattern" || true)"
+    if [ -n "$found" ]; then
+      local cur_size
+      cur_size="$(wc -c < "$found" | tr -d ' ')"
+      if [ "$cur_size" -eq "$prev_size" ]; then
+        stable=$((stable + 1))
+      else
+        stable=0
+        prev_size="$cur_size"
+      fi
+      if [ "$stable" -ge 1 ]; then
+        echo ""
+        echo "[AUTO-COPY] Detected finished download: $(basename "$found") ($(format_bytes "$cur_size"))"
+        mkdir -p "$(dirname "$dst")"
+        cp -f "$found" "$dst"
+        [ -n "$extra_dst" ] && mkdir -p "$(dirname "$extra_dst")" && cp -f "$found" "$extra_dst"
+        echo "[OK]  Copied $label straight to USB!"
+        return 0
+      fi
+    fi
+    printf "\\r[WAIT] Watching %s for %s... (s + Enter to skip) " "$DOWNLOADS" "$pattern"
+  done
+}
+
+download_hf_gguf() {
+  local repo="$1" expected="$2" dst="$3" label="$4"
+  if [ -f "$dst" ] && [ "$(wc -c < "$dst" | tr -d ' ')" -gt 500000000 ]; then
+    echo "[SKIP] $label already exists on USB ($(basename "$dst"))"
+    return 0
+  fi
+  # First check Downloads folder for a complete valid GGUF
+  local local_hit
+  if local_hit="$(find_local 500000000 "$expected")"; then
+    echo "[COPY] Using cached $local_hit -> $dst"
+    cp -f "$local_hit" "$dst"
+    return 0
+  fi
+  local direct_url="https://huggingface.co/\${repo}/resolve/main/\${expected}?download=true"
+  local status
+  status="$(curl -sIL -o /dev/null -w '%{http_code}' "$direct_url" || echo "000")"
+  if [ "$status" = "200" ] || [ "$status" = "302" ] || [ "$status" = "307" ]; then
+    download_resumable "$direct_url" "$dst" "$label" && return 0
+  fi
+  echo "[INFO] Checking Hugging Face API for Q4_K_M GGUF in $repo..."
+  local resolved
+  resolved="$(curl -fsSL "https://huggingface.co/api/models/\${repo}" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+files = [s["rfilename"] for s in data.get("siblings", []) if s.get("rfilename", "").endswith(".gguf")]
+q4 = [f for f in files if "Q4_K_M" in f and "mmproj" not in f.lower()]
+print(q4[0] if q4 else (files[0] if files else ""))
+' || true)"
+  if [ -n "$resolved" ]; then
+    download_resumable "https://huggingface.co/\${repo}/resolve/main/\${resolved}?download=true" "$dst" "$label ($resolved)"
+  else
+    echo "[WARN] Could not auto-download $label from $repo"
+    MISSING_MANUAL+=("$label -> https://huggingface.co/$repo/tree/main")
+  fi
+}
+
+# ---------- 2. Download, Install Ventoy & Format AI_DATA ----------
+if [ "$SKIP_PARTITION" -eq 0 ]; then
+  if [ -z "$DISK" ]; then
+    echo ""
+    echo "=== Connected USB Drives ==="
+    lsblk -d -o NAME,PATH,SIZE,TRAN,MODEL | awk 'NR==1 || /usb/'
+    echo ""
+    read -r -p "Enter target USB device path (e.g. /dev/sdb): " DISK
+  fi
+
+  [ -b "$DISK" ] || { echo "[ERROR] '$DISK' is not a valid block device."; exit 1; }
+
+  ROOT_SRC="$(findmnt -n -o SOURCE /)"
+  ROOT_DISK="/dev/$(lsblk -no PKNAME "$ROOT_SRC" 2>/dev/null || basename "$ROOT_SRC")"
+  [ "$DISK" != "$ROOT_DISK" ] || { echo "[ABORT] $DISK hosts your root filesystem!"; exit 1; }
+
+  TRAN="$(lsblk -dn -o TRAN "$DISK" | tr -d '[:space:]')"
+  [ "$TRAN" = "usb" ] || { echo "[ABORT] $DISK is '$TRAN', not a USB drive."; exit 1; }
+
+  echo ""
+  echo "==================== CONFIRM FULL USB ERASE ===================="
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL "$DISK"
+  echo "----------------------------------------------------------------"
+  echo "This will ERASE $DISK and automatically create:"
+  echo "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
+  echo "  • Partition 2: $LABEL (exFAT, 100% of $RESERVE_MB MB reserve, 0 GB unallocated)"
+  echo "================================================================"
+  read -r -p "Type 'YES WIPE $DISK' to begin: " CONFIRM
+  [ "$CONFIRM" = "YES WIPE $DISK" ] || { echo "[ABORT] Cancelled. No changes made."; exit 1; }
+
+  # Download latest Ventoy if not already present (min 5 MB)
+  VENTOY_DIR=""
+  VENTOY_TAR="$(find_local 5000000 "ventoy-*-linux.tar.gz" || true)"
+  if [ -z "$VENTOY_TAR" ]; then
+    VENTOY_URL="$(curl -fsSL "https://api.github.com/repos/ventoy/Ventoy/releases/latest" | python3 -c '
+import json, sys
+for a in json.load(sys.stdin).get("assets", []):
+    n = a.get("name", "")
+    if n.endswith("-linux.tar.gz"):
+        print(a["browser_download_url"]); break
+')"
+    VENTOY_TAR="$DOWNLOADS/$(basename "$VENTOY_URL")"
+    download_resumable "$VENTOY_URL" "$VENTOY_TAR" "Ventoy (latest Linux release)"
+  else
+    echo "[SKIP] Using cached Ventoy archive: $VENTOY_TAR"
+  fi
+
+  echo "[VENTOY] Extracting $VENTOY_TAR..."
+  tar -xzf "$VENTOY_TAR" -C "$TMP_DIR"
+  VENTOY_DIR="$(dirname "$(find "$TMP_DIR" -name 'Ventoy2Disk.sh' | head -n 1)")"
+
+  echo "[VENTOY] Unmounting any existing partitions on $DISK..."
+  for p in $(lsblk -ln -o PATH "$DISK" | tail -n +2); do
+    umount "$p" 2>/dev/null || true
+  done
+
+  echo "[VENTOY] Installing Ventoy ($VENTOY_GPT_FLAG -r $RESERVE_MB MB) on $DISK..."
+  (
+    cd "$VENTOY_DIR"
+    bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK"
+  )
+
+  partprobe "$DISK" 2>/dev/null || true
+  udevadm settle
+  sleep 2
+
+  echo "[FORMAT] Creating Partition 2 using 100% of reserved unallocated space..."
+  FREE_LINE="$(parted -sm "$DISK" unit MiB print free | awk -F: '$5 ~ /^free/{last=$0} END{print last}')"
+  [ -n "$FREE_LINE" ] || { echo "[ERROR] No trailing unallocated space found after Ventoy install."; exit 1; }
+  FREE_START="$(echo "$FREE_LINE" | awk -F: '{print $2}' | tr -d ';')"
+  FREE_END="$(echo "$FREE_LINE" | awk -F: '{print $3}' | tr -d ';')"
+  parted -s "$DISK" mkpart primary "$FREE_START" "$FREE_END"
+  partprobe "$DISK" 2>/dev/null || true
+  udevadm settle
+  sleep 2
+
+  NEW_PART="$(lsblk -ln -o PATH,TYPE "$DISK" | awk '$2=="part"{p=$1} END{print p}')"
+  [ -n "$NEW_PART" ] || { echo "[ERROR] Could not locate new partition on $DISK."; exit 1; }
+
+  echo "[FORMAT] Formatting $NEW_PART as exFAT labeled '$LABEL'..."
+  mkfs.exfat -L "$LABEL" "$NEW_PART"
+  udevadm settle
+  sleep 2
+else
+  echo "[INFO] Skipping partitioning (--skip-partition). Using existing Ventoy & $LABEL partitions."
+fi
+
+# ---------- 3. Mount Both Partitions ----------
+VENTOY_DEV="/dev/disk/by-label/Ventoy"
+AI_DEV="/dev/disk/by-label/$LABEL"
+[ -e "$VENTOY_DEV" ] || { echo "[ERROR] Partition 'Ventoy' not found. Run without --skip-partition."; exit 1; }
+[ -e "$AI_DEV" ]     || { echo "[ERROR] Partition '$LABEL' not found. Run without --skip-partition."; exit 1; }
+
+umount "$VENTOY_DEV" 2>/dev/null || true
+umount "$AI_DEV" 2>/dev/null || true
+VENTOY_MNT="$TMP_DIR/mnt_ventoy"
+AI_MNT="$TMP_DIR/mnt_ai"
+mkdir -p "$VENTOY_MNT" "$AI_MNT"
+mount "$VENTOY_DEV" "$VENTOY_MNT"
+mount "$AI_DEV" "$AI_MNT"
+
+# ---------- 4. Unpack Embedded RescueDrive Kit (No Separate ZIP Needed) ----------
+echo ""
+echo "[KIT] Unpacking embedded RescueDrive agent, GUI, launchers & KB playbooks -> $LABEL/..."
+mkdir -p "$AI_MNT/bin" "$AI_MNT/models" "$AI_MNT/backups" "$AI_MNT/agent/kb"
+${embeddedWriteLines}
+echo "[OK]  Embedded kit unpacked successfully."
+
+# ---------- 5. Download & Install Bootable ISOs ----------
+echo ""
+echo "[ISOS] Downloading & staging Ventoy bootable ISOs..."
+${copySysrescue ? `
+SR_DST="$VENTOY_MNT/systemrescue-13.04-amd64.iso"
+if [ -f "$SR_DST" ] && [ "$(wc -c < "$SR_DST" | tr -d ' ')" -gt 1000000000 ]; then
+  echo "[SKIP] SystemRescue ISO already on USB."
+elif SR_LOCAL="$(find_local 1000000000 "systemrescue*.iso")"; then
+  echo "[COPY] Using cached $SR_LOCAL"
+  cp -f "$SR_LOCAL" "$SR_DST"
+else
+  download_resumable "$SYSRESCUE_URL" "$SR_DST" "SystemRescue 13.04 (x86_64)"
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "$SR_DST" | awk '{print $1}')"
+    if [ "$ACTUAL" = "$SYSRESCUE_SHA256" ]; then
+      echo "[OK]  SystemRescue SHA-256 verified."
+    else
+      echo "[WARN] SystemRescue SHA-256 mismatch (expected $SYSRESCUE_SHA256, got $ACTUAL)."
+    fi
+  fi
+fi
+` : '# SystemRescue disabled'}
+
+${copyMemtest ? `
+MT_DST="$VENTOY_MNT/memtest86plus.iso"
+if [ -f "$MT_DST" ] && [ "$(wc -c < "$MT_DST" | tr -d ' ')" -ge 1000000 ]; then
+  echo "[SKIP] MemTest86+ ISO already on USB."
+elif MT_LOCAL="$(find_local 1000000 "memtest*.iso" "mt86plus*.iso")"; then
+  echo "[COPY] Using cached $MT_LOCAL"
+  cp -f "$MT_LOCAL" "$MT_DST"
+elif MT_ZIP_LOCAL="$(find_local 1000000 "memtest*.iso.zip" "mt86plus*.iso.zip")"; then
+  echo "[EXTRACT] Using cached $MT_ZIP_LOCAL"
+  unzip -jo "$MT_ZIP_LOCAL" "*.iso" -d "$TMP_DIR/mt"
+  cp -f "$TMP_DIR/mt/"*.iso "$MT_DST"
+else
+  MT_URL="$(curl -fsSL "https://www.memtest.org/" | python3 -c '
+import re, sys
+html = sys.stdin.read()
+hits = re.findall(r"(?:https://www\\.memtest\\.org/)?(download/v[0-9.]+/mt86plus_[0-9.]+_x86_64\\.iso\\.zip)", html)
+hits = [h for h in hits if "grub" not in h.lower()]
+print("https://www.memtest.org/" + hits[0] if hits else "")
+' || true)"
+  if [ -n "$MT_URL" ]; then
+    MT_ZIP="$TMP_DIR/mt86plus.iso.zip"
+    if download_resumable "$MT_URL" "$MT_ZIP" "MemTest86+ Linux ISO (64-bit)"; then
+      unzip -jo "$MT_ZIP" "*.iso" -d "$TMP_DIR/mt"
+      cp -f "$TMP_DIR/mt/"*.iso "$MT_DST"
+      echo "[OK]  MemTest86+ extracted to Ventoy/memtest86plus.iso"
+    fi
+  else
+    MISSING_MANUAL+=("MemTest86+ Linux ISO (64-bit) -> https://www.memtest.org/")
+  fi
+fi
+` : '# MemTest86+ disabled'}
+
+# Guided/hybrid ISOs: attempt direct fetch where possible, else auto-open browser & watch Downloads
+${copyHbcd ? `
+HB_DST="$VENTOY_MNT/HBCD_PE_x64_v2.0.3.iso"
+if [ -f "$HB_DST" ] && [ "$(wc -c < "$HB_DST" | tr -d ' ')" -gt 2000000000 ]; then
+  echo "[SKIP] Hiren's BootCD PE already on USB."
+elif HB_LOCAL="$(find_local 2000000000 "HBCD_PE*.iso")"; then
+  echo "[COPY] Using cached $HB_LOCAL -> $HB_DST"
+  cp -f "$HB_LOCAL" "$HB_DST"
+else
+  HB_DIRECT="$(curl -fsSL "https://www.hirensbootcd.org/download/" | python3 -c '
+import re, sys
+html = sys.stdin.read()
+hits = re.findall(r"https?://[^\\s\\x22\\x27<>]*HBCD_PE[^\\s\\x22\\x27<>]*\\.iso", html, re.I)
+print(hits[0] if hits else "")
+' || true)"
+  if [ -n "$HB_DIRECT" ] && download_resumable "$HB_DIRECT" "$HB_DST" "Hiren's BootCD PE x64 ISO"; then
+    echo "[OK]  Hiren's BootCD PE downloaded directly to USB!"
+  else
+    wait_and_copy_browser_download "Hiren's BootCD PE x64 ISO" "https://www.hirensbootcd.org/download/" "HBCD_PE*.iso" 2000000000 "$HB_DST" || true
+  fi
+fi
+` : "# Hiren's PE disabled"}
+
+${copyWin11 ? `
+wait_and_copy_browser_download "Windows 11 x64 Official ISO" "https://www.microsoft.com/software-download/windows11" "Win11*.iso" 3000000000 "$VENTOY_MNT/Win11_x64.iso" ${expectDismIso ? `"$AI_MNT/isos/Win11_x64.iso"` : '""'} || true
+` : '# Windows 11 ISO disabled'}
+
+${copyWin10 ? `
+wait_and_copy_browser_download "Windows 10 x64 Official ISO" "https://www.microsoft.com/software-download/windows10" "Win10*.iso" 3000000000 "$VENTOY_MNT/Win10_x64.iso" || true
+` : '# Windows 10 ISO disabled'}
+
+# ---------- 6. Download llamafile + Python Embeddable ----------
+echo ""
+echo "[RUNTIME] Downloading llamafile ($LLAMAFILE_VARIANT)..."
+if [ -f "$AI_MNT/bin/llamafile" ] && [ -f "$AI_MNT/bin/llamafile.exe" ] && [ "$(wc -c < "$AI_MNT/bin/llamafile" | tr -d ' ')" -ge 20000000 ]; then
+  echo "[SKIP] llamafile already present on USB."
+elif LL_LOCAL="$(find_local 20000000 "llamafile-[0-9]*" "llamafile")"; then
+  echo "[COPY] Using cached $LL_LOCAL"
+  cp -f "$LL_LOCAL" "$AI_MNT/bin/llamafile"
+  cp -f "$LL_LOCAL" "$AI_MNT/bin/llamafile.exe"
+  chmod +x "$AI_MNT/bin/llamafile" 2>/dev/null || true
+else
+  LL_URL="$(curl -fsSL "https://api.github.com/repos/mozilla-ai/llamafile/releases/latest" | python3 -c '
+import json, re, sys
+assets = json.load(sys.stdin).get("assets", [])
+exact = [a for a in assets if re.match(r"^llamafile-[0-9]+\\.[0-9]+(\\.[0-9]+)?$", a.get("name", ""))]
+if not exact:
+    exact = [a for a in assets if "llamafile" in a.get("name", "").lower() and not a["name"].endswith((".zip",".tar.gz",".sha256",".txt",".md"))]
+print(exact[0]["browser_download_url"] if exact else "")
+' || true)"
+  if [ -n "$LL_URL" ]; then
+    LL_TMP="$DOWNLOADS/$(basename "$LL_URL")"
+    download_resumable "$LL_URL" "$LL_TMP" "llamafile (latest release)"
+    cp -f "$LL_TMP" "$AI_MNT/bin/llamafile"
+    cp -f "$LL_TMP" "$AI_MNT/bin/llamafile.exe"
+    chmod +x "$AI_MNT/bin/llamafile" 2>/dev/null || true
+    echo "[OK]  Staged bin/llamafile and bin/llamafile.exe"
+  else
+    MISSING_MANUAL+=("llamafile binary -> https://github.com/mozilla-ai/llamafile/releases")
+  fi
+fi
+
+${expectWinPy ? `
+echo ""
+echo "[RUNTIME] Downloading Python 3.13.12 Embeddable (Windows x64)..."
+if [ -f "$AI_MNT/bin/win_python/python.exe" ]; then
+  echo "[SKIP] Python Embeddable already extracted on USB."
+else
+  PY_ZIP="$(find_local 5000000 "python-3.13.12-embed-amd64.zip" "python-*-embed-amd64.zip" || true)"
+  if [ -z "$PY_ZIP" ]; then
+    PY_ZIP="$DOWNLOADS/python-3.13.12-embed-amd64.zip"
+    download_resumable "$WINPY_URL" "$PY_ZIP" "Python 3.13.12 Embeddable"
+  else
+    echo "[COPY] Using cached $PY_ZIP"
+  fi
+  mkdir -p "$AI_MNT/bin/win_python"
+  unzip -o "$PY_ZIP" -d "$AI_MNT/bin/win_python" >/dev/null
+  echo "[OK]  Extracted to bin/win_python/"
+fi
+` : '# Python Embeddable disabled'}
+
+${expectClamav ? `
+echo ""
+echo "[CLAMAV] Fetching offline virus signature databases..."
+mkdir -p "$AI_MNT/db/clamav"
+CLAM_NEED=0
+for cvd in main.cvd daily.cvd bytecode.cvd; do
+  if [ -f "$AI_MNT/db/clamav/$cvd" ] && [ "$(wc -c < "$AI_MNT/db/clamav/$cvd" | tr -d ' ')" -ge 100000 ]; then
+    echo "[SKIP] ClamAV $cvd already on USB."
+  elif CVD_LOCAL="$(find_local 100000 "$cvd")"; then
+    echo "[COPY] Using cached $CVD_LOCAL -> $AI_MNT/db/clamav/$cvd"
+    cp -f "$CVD_LOCAL" "$AI_MNT/db/clamav/$cvd"
+  else
+    CLAM_NEED=1
+  fi
+done
+if [ "$CLAM_NEED" -eq 1 ]; then
+  if ! command -v freshclam >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    echo "[SETUP] Installing clamav-freshclam for automatic signature downloads..."
+    apt-get update -y && apt-get install -y clamav-freshclam || true
+  fi
+  if command -v freshclam >/dev/null 2>&1; then
+    CLAM_TMP="$TMP_DIR/clamav_db"
+    mkdir -p "$CLAM_TMP"
+    cat > "$TMP_DIR/freshclam.conf" <<'__FC__'
+DatabaseMirror database.clamav.net
+ConnectTimeout 30
+ReceiveTimeout 60
+__FC__
+    freshclam --config-file="$TMP_DIR/freshclam.conf" --datadir="$CLAM_TMP" --stdout || true
+    for cvd in main.cvd daily.cvd bytecode.cvd; do
+      if [ -f "$CLAM_TMP/$cvd" ]; then
+        cp -f "$CLAM_TMP/$cvd" "$AI_MNT/db/clamav/$cvd"
+        echo "[OK]  Staged ClamAV $cvd automatically."
+      fi
+    done
+  fi
+  for cvd in main.cvd daily.cvd bytecode.cvd; do
+    if [ ! -f "$AI_MNT/db/clamav/$cvd" ]; then
+      wait_and_copy_browser_download "ClamAV $cvd" "https://www.clamav.net/downloads" "$cvd" 100000 "$AI_MNT/db/clamav/$cvd" || true
+    fi
+  done
+fi
+` : '# ClamAV DB disabled'}
+
+# ---------- 7. Download Selected GGUF LLM Models ----------
+echo ""
+echo "[MODELS] Downloading selected LLM model(s) from Hugging Face..."
+${modelDownloadLines || '# (no models selected)'}
+
+# ---------- 8. Verify Everything ----------
+echo ""
+echo "[VERIFY] Flushing buffers and running verify_usb.sh..."
+sync
+bash "$AI_MNT/verify_usb.sh" || true
+
+echo ""
+echo "================================================================"
+if [ \${#MISSING_MANUAL[@]} -eq 0 ]; then
+  echo "  ALL DONE! Your RescueDrive USB is 100% built and ready to boot."
+else
+  echo "  AUTOMATIC SETUP COMPLETE!"
+  echo "  Drop these browser-only downloads into $DOWNLOADS and re-run"
+  echo "  with --skip-partition to finish copying them:"
+  for item in "\${MISSING_MANUAL[@]}"; do
+    echo "    • $item"
+  done
+fi
+echo "================================================================"
+`;
+}
+
+/**
+ * Self-contained Windows PowerShell end-to-end USB provisioner.
+ * Embeds the entire RescueDrive kit in Base64, downloads Ventoy, llamafile, SystemRescue,
+ * MemTest86+, Python Embeddable, and every selected Hugging Face GGUF model directly,
+ * partitions & formats the USB drive, and runs verify_usb.ps1 automatically.
+ */
+export function generateAutoSetupPs1(
+  config: ScriptConfig,
+  math: PartitionMath,
+  components: KitComponent[],
+  enabledIds: Record<string, boolean>,
+  kbDocs: KbDocument[],
+): string {
+  const gptArg = config.partitionStyle === 'GPT' ? '/GPT' : '';
+  const embedded = buildEmbeddedKitFiles(config, math, components, enabledIds, kbDocs);
+  const enabledModels = components.filter((c) => c.category === 'model' && enabledIds[c.id]);
+
+  const copySysrescue = Boolean(enabledIds['sysrescue']);
+  const copyHbcd = Boolean(enabledIds['hbcd']);
+  const copyWin11 = Boolean(enabledIds['win11_iso']);
+  const copyWin10 = Boolean(enabledIds['win10_iso']);
+  const copyMemtest = Boolean(enabledIds['memtest86plus']);
+  const expectWinPy = Boolean(enabledIds['win_python']);
+  const expectDismIso = Boolean(enabledIds['win11_dism_copy']);
+  const expectClamav = Boolean(enabledIds['clamav_db']);
+
+  const embeddedWriteLines = embedded
+    .map(
+      (f) =>
+        `Write-EmbeddedFile "${f.relPath.replace(/\//g, '\\')}" @'\n${f.b64}\n'@`,
+    )
+    .join('\n');
+
+  const modelDownloadLines = enabledModels
+    .map((m) => {
+      const repo = getHfRepoFromUrl(m.sourceUrl) ?? '';
+      return `Download-HfGguf -Repo "${repo}" -Expected "${m.shortLabel}" -Dest (Join-Path $AiRoot "models\\${m.shortLabel}") -LabelText "${m.name}"`;
+    })
+    .join('\n');
+
+  const modelAuditLines = enabledModels
+    .map((m) => `Check-ToolStatus -LabelText "${m.name}" -Mode "auto" -MinBytes 500000000 -UsbTarget "A" -UsbRelPath "models\\${m.shortLabel}" -Patterns @("${m.shortLabel}")`)
+    .join('\n');
+
+  return `<#
+  RescueDrive Studio - All-in-One Auto-Installer (Windows PowerShell)
+  1. Validates which tools/ISOs/models are already downloaded (flags partial/invalid files)
+  2. Downloads & unzips Ventoy, installs it (${config.partitionStyle}, ${math.aiDataPreserveMB} MB reserve)
+  3. Formats Partition 2 (${config.volumeLabel}, exFAT, 0 GB unallocated)
+  4. Unpacks the embedded RescueDrive agent + playbooks
+  5. Downloads SystemRescue, MemTest86+, llamafile, Python Embed & selected Hugging Face GGUF models
+  6. Runs verify_usb.ps1 automatically
+
+  Usage:
+    Check existing downloads: .\\RescueDrive_Setup.ps1 -CheckOnly
+    Full auto setup:          .\\RescueDrive_Setup.ps1
+    Already partitioned USB:  .\\RescueDrive_Setup.ps1 -SkipPartition
+#>
+param(
+    [int]$DiskNumber = -1,
+    [string]$DownloadsDir = "$env:USERPROFILE\\Downloads",
+    [switch]$SkipPartition,
+    [switch]$CheckOnly
+)
+
+$ErrorActionPreference = "Stop"
+$Label = "${config.volumeLabel}"
+$ReserveMB = ${math.aiDataPreserveMB}
+$SysrescueUrl = "https://sourceforge.net/projects/systemrescuecd/files/sysresccd-x86/13.04/systemrescue-13.04-amd64.iso/download"
+$SysrescueSha = "0bceef177de6a39b7088a2625ab9100b953470d02948a03fe81f5ee9dba68938"
+$WinPyUrl = "https://www.python.org/ftp/python/3.13.12/python-3.13.12-embed-amd64.zip"
+$MissingManual = New-Object System.Collections.Generic.List[string]
+
+if (-not $CheckOnly) {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { throw "Please run PowerShell as Administrator (or pass -CheckOnly to audit Downloads without Admin)." }
+}
+
+if (-not (Test-Path $DownloadsDir)) { New-Item -ItemType Directory -Path $DownloadsDir -Force | Out-Null }
+
+function Format-Bytes([long]$Bytes) {
+    if ($Bytes -ge 1MB) { return "$([math]::Round($Bytes / 1MB, 0)) MB" }
+    return "$([math]::Round($Bytes / 1KB, 0)) KB"
+}
+
+function Find-Local([string[]]$Patterns, [long]$MinBytes = 0) {
+    foreach ($p in $Patterns) {
+        $hit = Get-ChildItem -Path $DownloadsDir -Filter $p -File -Recurse -Depth 2 -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -notmatch '\\.(part|crdownload|tmp|aria2|partial)$' -and
+                $_.Length -ge $MinBytes
+            } | Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    }
+    return $null
+}
+
+function Find-PartialLocal([string[]]$Patterns) {
+    foreach ($p in $Patterns) {
+        foreach ($ext in @(".part", ".crdownload", ".tmp", ".aria2", ".partial")) {
+            $hit = Get-ChildItem -Path $DownloadsDir -Filter "$p$ext" -File -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) { return $hit.FullName }
+        }
+    }
+    return $null
+}
+
+# ---------- Pre-Flight Validation: Check Already-Downloaded Tools ----------
+$AuditOnUsb = 0; $AuditCached = 0; $AuditPartial = 0; $AuditAuto = 0; $AuditGuided = 0
+$AuditVentoyRoot = $null
+$AuditAiRoot = $null
+$CheckUsbState = ($SkipPartition -or $CheckOnly)
+
+if ($CheckUsbState) {
+    $vVol = Get-Volume -FileSystemLabel "Ventoy" -ErrorAction SilentlyContinue
+    $aVol = Get-Volume -FileSystemLabel $Label -ErrorAction SilentlyContinue
+    if ($vVol -and $vVol.DriveLetter) { $AuditVentoyRoot = "$($vVol.DriveLetter):\\" }
+    if ($aVol -and $aVol.DriveLetter) { $AuditAiRoot = "$($aVol.DriveLetter):\\" }
+}
+
+function Check-ToolStatus([string]$LabelText, [string]$Mode, [long]$MinBytes, [string]$UsbTarget, [string]$UsbRelPath, [string[]]$Patterns) {
+    if ($CheckUsbState -and $UsbRelPath) {
+        $root = if ($UsbTarget -eq "V") { $AuditVentoyRoot } elseif ($UsbTarget -eq "A") { $AuditAiRoot } else { $null }
+        if ($root) {
+            $fullUsb = Join-Path $root $UsbRelPath
+            if ((Test-Path $fullUsb) -and ((Get-Item $fullUsb).Length -ge $MinBytes)) {
+                $script:AuditOnUsb++
+                Write-Host ("  [ON USB]   {0,-34} {1}" -f $LabelText, (Format-Bytes (Get-Item $fullUsb).Length)) -ForegroundColor Green
+                return
+            }
+        }
+    }
+    $partial = Find-PartialLocal $Patterns
+    if ($partial) {
+        $script:AuditPartial++
+        Write-Host ("  [PARTIAL]  {0,-34} in progress: {1}" -f $LabelText, (Split-Path -Leaf $partial)) -ForegroundColor Yellow
+        return
+    }
+    $local = Find-Local -Patterns $Patterns -MinBytes $MinBytes
+    if ($local) {
+        $script:AuditCached++
+        Write-Host ("  [CACHED]   {0,-34} {1} ({2})" -f $LabelText, (Split-Path -Leaf $local), (Format-Bytes (Get-Item $local).Length)) -ForegroundColor Cyan
+        return
+    }
+    $small = Find-Local -Patterns $Patterns -MinBytes 0
+    if ($small) {
+        $script:AuditPartial++
+        Write-Host ("  [INVALID]  {0,-34} too small ({1} < {2}): {3}" -f $LabelText, (Format-Bytes (Get-Item $small).Length), (Format-Bytes $MinBytes), (Split-Path -Leaf $small)) -ForegroundColor Yellow
+        return
+    }
+    if ($Mode -eq "guided") {
+        $script:AuditGuided++
+        Write-Host ("  [GUIDED]   {0,-34} missing (will open browser & auto-copy)" -f $LabelText) -ForegroundColor DarkYellow
+    } else {
+        $script:AuditAuto++
+        Write-Host ("  [AUTO-DL]  {0,-34} missing (will download automatically)" -f $LabelText) -ForegroundColor Gray
+    }
+}
+
+Write-Host "================================================================"
+Write-Host "  RescueDrive All-in-One Auto-Installer (${math.nominalGB} GB · ${config.partitionStyle} · ${config.volumeLabel})"
+Write-Host "================================================================"
+Write-Host ""
+Write-Host "=== Pre-Flight Download Validation ===" -ForegroundColor Cyan
+Write-Host "Scanning cache folder: $DownloadsDir"
+if ($CheckUsbState) {
+    if ($AuditVentoyRoot -or $AuditAiRoot) {
+        $vLabel = if ($AuditVentoyRoot) { $AuditVentoyRoot } else { "not found" }
+        $aLabel = if ($AuditAiRoot) { $AuditAiRoot } else { "not found" }
+        Write-Host "Scanning mounted USB:  Ventoy=$vLabel | $Label=$aLabel"
+    } else {
+        Write-Host "USB scan note:         Ventoy/$Label volumes not currently detected"
+    }
+} else {
+    Write-Host "Mode:                  Fresh USB wipe (checking $DownloadsDir cache only)"
+}
+Write-Host "----------------------------------------------------------------"
+if (-not $SkipPartition) {
+    Check-ToolStatus -LabelText "Ventoy installer (Windows)" -Mode "auto" -MinBytes 5000000 -UsbTarget "" -UsbRelPath "" -Patterns @("ventoy-*-windows.zip")
+}
+${copySysrescue ? 'Check-ToolStatus -LabelText "SystemRescue 13.04 ISO" -Mode "auto" -MinBytes 1000000000 -UsbTarget "V" -UsbRelPath "systemrescue-13.04-amd64.iso" -Patterns @("systemrescue*.iso")' : ''}
+${copyMemtest ? 'Check-ToolStatus -LabelText "MemTest86+ ISO" -Mode "auto" -MinBytes 1000000 -UsbTarget "V" -UsbRelPath "memtest86plus.iso" -Patterns @("memtest*.iso", "mt86plus*.iso", "memtest*.iso.zip", "mt86plus*.iso.zip")' : ''}
+${copyHbcd ? 'Check-ToolStatus -LabelText "Hiren\x27s BootCD PE x64 ISO" -Mode "guided" -MinBytes 2000000000 -UsbTarget "V" -UsbRelPath "HBCD_PE_x64_v2.0.3.iso" -Patterns @("HBCD_PE*.iso")' : ''}
+${copyWin11 ? 'Check-ToolStatus -LabelText "Windows 11 x64 ISO" -Mode "guided" -MinBytes 3000000000 -UsbTarget "V" -UsbRelPath "Win11_x64.iso" -Patterns @("Win11*.iso")' : ''}
+${copyWin10 ? 'Check-ToolStatus -LabelText "Windows 10 x64 ISO" -Mode "guided" -MinBytes 3000000000 -UsbTarget "V" -UsbRelPath "Win10_x64.iso" -Patterns @("Win10*.iso")' : ''}
+Check-ToolStatus -LabelText "llamafile runtime" -Mode "auto" -MinBytes 20000000 -UsbTarget "A" -UsbRelPath "bin\\llamafile" -Patterns @("llamafile-[0-9]*", "llamafile")
+${expectWinPy ? 'Check-ToolStatus -LabelText "Python 3.13.12 Embed (Win)" -Mode "auto" -MinBytes 5000000 -UsbTarget "A" -UsbRelPath "bin\\win_python\\python.exe" -Patterns @("python-3.13.12-embed-amd64.zip", "python-*-embed-amd64.zip")' : ''}
+${expectClamav ? `Check-ToolStatus -LabelText "ClamAV main.cvd" -Mode "guided" -MinBytes 100000 -UsbTarget "A" -UsbRelPath "db\\clamav\\main.cvd" -Patterns @("main.cvd")
+Check-ToolStatus -LabelText "ClamAV daily.cvd" -Mode "guided" -MinBytes 100000 -UsbTarget "A" -UsbRelPath "db\\clamav\\daily.cvd" -Patterns @("daily.cvd")
+Check-ToolStatus -LabelText "ClamAV bytecode.cvd" -Mode "guided" -MinBytes 100000 -UsbTarget "A" -UsbRelPath "db\\clamav\\bytecode.cvd" -Patterns @("bytecode.cvd")` : ''}
+${modelAuditLines}
+Write-Host "----------------------------------------------------------------"
+Write-Host "Summary: $AuditOnUsb on USB · $AuditCached cached locally · $AuditPartial partial/invalid · $AuditAuto to auto-download · $AuditGuided auto-guided"
+if ($AuditPartial -gt 0) {
+    Write-Host "[NOTE] Partial or too-small files above will be ignored and re-fetched cleanly." -ForegroundColor Yellow
+}
+
+if ($CheckOnly) {
+    Write-Host ""
+    Write-Host "[CHECK-ONLY] Validation finished. No files downloaded and no disks modified." -ForegroundColor Green
+    return
+}
+
+function Download-Resumable([string]$Url, [string]$Dest, [string]$Desc) {
+    Write-Host "[DOWNLOAD] $Desc" -ForegroundColor Cyan
+    & curl.exe -fSL --retry 3 --retry-delay 2 -C - -A "RescueDrive-Setup/1.0" -o "$Dest" "$Url"
+    if ($LASTEXITCODE -ne 0) { throw "Download failed for $Desc ($Url)" }
+}
+
+function Write-EmbeddedFile([string]$RelPath, [string]$B64) {
+    $Full = Join-Path $AiRoot $RelPath
+    $Dir = Split-Path -Parent $Full
+    if (-not (Test-Path $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+    [System.IO.File]::WriteAllBytes($Full, [System.Convert]::FromBase64String($B64.Trim()))
+}
+
+function Wait-AndCopyBrowserDownload([string]$LabelText, [string]$Url, [string]$Pattern, [long]$MinBytes, [string]$Dest, [string]$ExtraDest = "") {
+    if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -ge $MinBytes)) {
+        Write-Host "[SKIP] $LabelText already on USB." -ForegroundColor DarkGray
+        if ($ExtraDest -and -not (Test-Path $ExtraDest)) {
+            $ed = Split-Path -Parent $ExtraDest; if (-not (Test-Path $ed)) { New-Item -ItemType Directory -Path $ed -Force | Out-Null }
+            Copy-Item -Path $Dest -Destination $ExtraDest -Force
+        }
+        return
+    }
+    $local = Find-Local -Patterns @($Pattern) -MinBytes $MinBytes
+    if ($local) {
+        Write-Host "[COPY] Using cached $local -> $Dest" -ForegroundColor Cyan
+        $dir = Split-Path -Parent $Dest; if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Copy-Item -Path $local -Destination $Dest -Force
+        if ($ExtraDest) { $ed = Split-Path -Parent $ExtraDest; if (-not (Test-Path $ed)) { New-Item -ItemType Directory -Path $ed -Force | Out-Null }; Copy-Item -Path $local -Destination $ExtraDest -Force }
+        return
+    }
+    Write-Host ""
+    Write-Host "----------------------------------------------------------------" -ForegroundColor Yellow
+    Write-Host "[GUIDED STEP] $LabelText" -ForegroundColor Yellow
+    Write-Host "  Opening browser: $Url"
+    Write-Host "  Click Download in your browser — this script is watching"
+    Write-Host "  $DownloadsDir and will copy it straight to your USB when done!"
+    Write-Host "  (Press 'S' at any time to skip this item.)"
+    Write-Host "----------------------------------------------------------------" -ForegroundColor Yellow
+    Start-Process $Url
+    $prevSize = 0
+    $stable = 0
+    while ($true) {
+        if ([Console]::KeyAvailable) {
+            $k = [Console]::ReadKey($true)
+            if ($k.Key -eq 'S') {
+                Write-Host "[SKIP] Skipped $LabelText." -ForegroundColor Yellow
+                $script:MissingManual.Add("$LabelText -> $Url")
+                return
+            }
+        }
+        $partial = Find-PartialLocal @($Pattern)
+        if (-not $partial) {
+            $hit = Find-Local -Patterns @($Pattern) -MinBytes $MinBytes
+            if ($hit) {
+                $sz = (Get-Item $hit).Length
+                if ($sz -eq $prevSize) { $stable++ } else { $stable = 0; $prevSize = $sz }
+                if ($stable -ge 1) {
+                    Write-Host "[AUTO-COPY] Detected finished download: $(Split-Path -Leaf $hit) ($(Format-Bytes $sz))" -ForegroundColor Green
+                    $dir = Split-Path -Parent $Dest; if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+                    Copy-Item -Path $hit -Destination $Dest -Force
+                    if ($ExtraDest) { $ed = Split-Path -Parent $ExtraDest; if (-not (Test-Path $ed)) { New-Item -ItemType Directory -Path $ed -Force | Out-Null }; Copy-Item -Path $hit -Destination $ExtraDest -Force }
+                    Write-Host "[OK] Copied $LabelText straight to USB!" -ForegroundColor Green
+                    return
+                }
+            }
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
+function Download-HfGguf([string]$Repo, [string]$Expected, [string]$Dest, [string]$LabelText) {
+    if ((Test-Path $Dest) -and ((Get-Item $Dest).Length -gt 500MB)) {
+        Write-Host "[SKIP] $LabelText already on USB." -ForegroundColor DarkGray
+        return
+    }
+    $local = Find-Local -Patterns @($Expected) -MinBytes 500000000
+    if ($local) {
+        Write-Host "[COPY] Using cached $local" -ForegroundColor Cyan
+        Copy-Item -Path $local -Destination $Dest -Force
+        return
+    }
+    $direct = "https://huggingface.co/$Repo/resolve/main/$Expected?download=true"
+    try {
+        Download-Resumable -Url $direct -Dest $Dest -Desc $LabelText
+        return
+    } catch {
+        Write-Host "[INFO] Checking Hugging Face API for Q4_K_M GGUF in $Repo..." -ForegroundColor Yellow
+    }
+    try {
+        $info = Invoke-RestMethod -Uri "https://huggingface.co/api/models/$Repo"
+        $ggufs = $info.siblings | ForEach-Object { $_.rfilename } | Where-Object { $_ -like "*.gguf" -and $_ -notlike "*mmproj*" }
+        $pick = ($ggufs | Where-Object { $_ -like "*Q4_K_M*" } | Select-Object -First 1)
+        if (-not $pick) { $pick = ($ggufs | Select-Object -First 1) }
+        if ($pick) {
+            Download-Resumable -Url "https://huggingface.co/$Repo/resolve/main/$pick?download=true" -Dest $Dest -Desc "$LabelText ($pick)"
+            return
+        }
+    } catch {}
+    $script:MissingManual.Add("$LabelText -> https://huggingface.co/$Repo/tree/main")
+}
+
+# ---------- 1. Download, Install Ventoy & Format AI_DATA ----------
+if (-not $SkipPartition) {
+    Write-Host "=== Connected USB Drives ===" -ForegroundColor Cyan
+    Get-Disk | Where-Object { $_.BusType -eq 'USB' } | Format-Table Number, FriendlyName, @{n='Size(GB)';e={[math]::Round($_.Size/1GB,1)}}, PartitionStyle -AutoSize
+    if ($DiskNumber -lt 0) { $DiskNumber = [int](Read-Host "Enter USB DiskNumber") }
+    $disk = Get-Disk -Number $DiskNumber -ErrorAction Stop
+    if ($disk.BusType -ne 'USB') { throw "ABORT: Disk $DiskNumber is not USB." }
+
+    Write-Host ""
+    Write-Host "==================== CONFIRM FULL USB ERASE ====================" -ForegroundColor Red
+    Write-Host "Disk $DiskNumber : $($disk.FriendlyName) ($([math]::Round($disk.Size/1GB,1)) GB)"
+    Write-Host "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
+    Write-Host "  • Partition 2: $Label (exFAT, 100% of $ReserveMB MB reserve, 0 GB unallocated)"
+    Write-Host "================================================================" -ForegroundColor Red
+    $confirm = Read-Host "Type 'YES WIPE DISK $DiskNumber' to begin"
+    if ($confirm -ne "YES WIPE DISK $DiskNumber") { throw "ABORT: Cancelled." }
+
+    $vZip = Find-Local -Patterns @("ventoy-*-windows.zip") -MinBytes 5000000
+    if (-not $vZip) {
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ventoy/Ventoy/releases/latest" -Headers @{"User-Agent"="RescueDrive-Setup"}
+        $asset = $rel.assets | Where-Object { $_.name -like "*-windows.zip" } | Select-Object -First 1
+        $vZip = Join-Path $DownloadsDir $asset.name
+        Download-Resumable -Url $asset.browser_download_url -Dest $vZip -Desc "Ventoy (latest Windows release)"
+    }
+    $vTmp = Join-Path $env:TEMP "rescuedrive_ventoy"
+    if (Test-Path $vTmp) { Remove-Item $vTmp -Recurse -Force }
+    Expand-Archive -Path $vZip -DestinationPath $vTmp -Force
+    $vExe = (Get-ChildItem -Path $vTmp -Filter "Ventoy2Disk.exe" -Recurse | Select-Object -First 1).FullName
+    $vDir = Split-Path -Parent $vExe
+
+    Write-Host "[VENTOY] Installing Ventoy on Disk $DiskNumber..." -ForegroundColor Cyan
+    $vArgs = @("VTOYCLI", "/I", "/PhyDrive:$DiskNumber"${gptArg ? `, "${gptArg}"` : ''}, "/R:$ReserveMB")
+    $proc = Start-Process -FilePath $vExe -ArgumentList $vArgs -WorkingDirectory $vDir -Wait -PassThru
+    if ($proc.ExitCode -ne 0) { throw "Ventoy2Disk.exe failed (exit $($proc.ExitCode))." }
+
+    Start-Sleep -Seconds 3
+    Update-HostStorageCache
+    Write-Host "[FORMAT] Creating Partition 2 ($Label, exFAT, 100% of reserve)..." -ForegroundColor Cyan
+    $newPart = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter
+    Format-Volume -Partition $newPart -FileSystem exFAT -NewFileSystemLabel $Label -Confirm:$false | Out-Null
+    Start-Sleep -Seconds 2
+}
+
+$VentoyVol = Get-Volume -FileSystemLabel "Ventoy" -ErrorAction SilentlyContinue
+$AiVol     = Get-Volume -FileSystemLabel $Label -ErrorAction SilentlyContinue
+if (-not $VentoyVol -or -not $VentoyVol.DriveLetter) { throw "Volume 'Ventoy' not found." }
+if (-not $AiVol -or -not $AiVol.DriveLetter)         { throw "Volume '$Label' not found." }
+$VentoyRoot = "$($VentoyVol.DriveLetter):\\"
+$AiRoot     = "$($AiVol.DriveLetter):\\"
+
+# ---------- 2. Unpack Embedded RescueDrive Kit ----------
+Write-Host "[KIT] Unpacking embedded RescueDrive agent, GUI, launchers & KB playbooks..." -ForegroundColor Cyan
+New-Item -ItemType Directory -Path (Join-Path $AiRoot "bin"), (Join-Path $AiRoot "models"), (Join-Path $AiRoot "backups"), (Join-Path $AiRoot "agent\\kb") -Force | Out-Null
+${embeddedWriteLines}
+
+# ---------- 3. Download Bootable ISOs ----------
+${copySysrescue ? `
+$srDst = Join-Path $VentoyRoot "systemrescue-13.04-amd64.iso"
+if ((Test-Path $srDst) -and ((Get-Item $srDst).Length -gt 1GB)) {
+    Write-Host "[SKIP] SystemRescue ISO already on USB." -ForegroundColor DarkGray
+} elseif ($srLocal = Find-Local -Patterns @("systemrescue*.iso") -MinBytes 1000000000) {
+    Write-Host "[COPY] Using cached $srLocal" -ForegroundColor Cyan
+    Copy-Item -Path $srLocal -Destination $srDst -Force
+} else {
+    Download-Resumable -Url $SysrescueUrl -Dest $srDst -Desc "SystemRescue 13.04 (x86_64)"
+    $hash = (Get-FileHash -Path $srDst -Algorithm SHA256).Hash.ToLower()
+    if ($hash -eq $SysrescueSha) { Write-Host "[OK] SystemRescue SHA-256 verified." -ForegroundColor Green }
+}
+` : '# SystemRescue disabled'}
+
+${copyMemtest ? `
+$mtDst = Join-Path $VentoyRoot "memtest86plus.iso"
+if (-not ((Test-Path $mtDst) -and ((Get-Item $mtDst).Length -ge 1000000))) {
+    $mtLocal = Find-Local -Patterns @("memtest*.iso", "mt86plus*.iso") -MinBytes 1000000
+    $mtZipLocal = Find-Local -Patterns @("memtest*.iso.zip", "mt86plus*.iso.zip") -MinBytes 1000000
+    if ($mtLocal) {
+        Write-Host "[COPY] Using cached $mtLocal" -ForegroundColor Cyan
+        Copy-Item -Path $mtLocal -Destination $mtDst -Force
+    } elseif ($mtZipLocal) {
+        Write-Host "[EXTRACT] Using cached $mtZipLocal" -ForegroundColor Cyan
+        $mtTmp = Join-Path $env:TEMP "rescuedrive_mt"
+        if (Test-Path $mtTmp) { Remove-Item $mtTmp -Recurse -Force }
+        Expand-Archive -Path $mtZipLocal -DestinationPath $mtTmp -Force
+        $iso = (Get-ChildItem -Path $mtTmp -Filter "*.iso" -Recurse | Select-Object -First 1).FullName
+        Copy-Item -Path $iso -Destination $mtDst -Force
+    } else {
+        try {
+            $html = (Invoke-WebRequest -Uri "https://www.memtest.org/" -UseBasicParsing).Content
+            $m = [regex]::Matches($html, '(download/v[0-9.]+/mt86plus_[0-9.]+_x86_64\\.iso\\.zip)') | Where-Object { $_.Value -notmatch 'grub' } | Select-Object -First 1
+            if ($m) {
+                $mtZip = Join-Path $env:TEMP "mt86plus.iso.zip"
+                Download-Resumable -Url ("https://www.memtest.org/" + $m.Value) -Dest $mtZip -Desc "MemTest86+ Linux ISO (64-bit)"
+                $mtTmp = Join-Path $env:TEMP "rescuedrive_mt"
+                if (Test-Path $mtTmp) { Remove-Item $mtTmp -Recurse -Force }
+                Expand-Archive -Path $mtZip -DestinationPath $mtTmp -Force
+                $iso = (Get-ChildItem -Path $mtTmp -Filter "*.iso" -Recurse | Select-Object -First 1).FullName
+                Copy-Item -Path $iso -Destination $mtDst -Force
+            } else { $MissingManual.Add("MemTest86+ Linux ISO -> https://www.memtest.org/") }
+        } catch { $MissingManual.Add("MemTest86+ Linux ISO -> https://www.memtest.org/") }
+    }
+}
+` : '# MemTest86+ disabled'}
+
+${copyHbcd ? `
+$hbDst = Join-Path $VentoyRoot "HBCD_PE_x64_v2.0.3.iso"
+if (-not ((Test-Path $hbDst) -and ((Get-Item $hbDst).Length -gt 2GB))) {
+    $hbLocal = Find-Local -Patterns @("HBCD_PE*.iso") -MinBytes 2000000000
+    if ($hbLocal) {
+        Write-Host "[COPY] Using cached $hbLocal" -ForegroundColor Cyan
+        Copy-Item -Path $hbLocal -Destination $hbDst -Force
+    } else {
+        $hbDirect = $null
+        try {
+            $hbHtml = (Invoke-WebRequest -Uri "https://www.hirensbootcd.org/download/" -UseBasicParsing).Content
+            $hbMatch = [regex]::Match($hbHtml, 'https?://[^\\s"''<>]*HBCD_PE[^\\s"''<>]*\\.iso', 'IgnoreCase')
+            if ($hbMatch.Success) { $hbDirect = $hbMatch.Value }
+        } catch {}
+        if ($hbDirect) {
+            try { Download-Resumable -Url $hbDirect -Dest $hbDst -Desc "Hiren's BootCD PE x64 ISO" } catch {}
+        }
+        if (-not ((Test-Path $hbDst) -and ((Get-Item $hbDst).Length -gt 2GB))) {
+            Wait-AndCopyBrowserDownload -LabelText "Hiren's BootCD PE x64 ISO" -Url "https://www.hirensbootcd.org/download/" -Pattern "HBCD_PE*.iso" -MinBytes 2000000000 -Dest $hbDst
+        }
+    }
+}
+` : "# Hiren's PE disabled"}
+
+${copyWin11 ? `
+Wait-AndCopyBrowserDownload -LabelText "Windows 11 x64 Official ISO" -Url "https://www.microsoft.com/software-download/windows11" -Pattern "Win11*.iso" -MinBytes 3000000000 -Dest (Join-Path $VentoyRoot "Win11_x64.iso") ${expectDismIso ? `-ExtraDest (Join-Path $AiRoot "isos\\Win11_x64.iso")` : ''}
+` : '# Windows 11 ISO disabled'}
+
+${copyWin10 ? `
+Wait-AndCopyBrowserDownload -LabelText "Windows 10 x64 Official ISO" -Url "https://www.microsoft.com/software-download/windows10" -Pattern "Win10*.iso" -MinBytes 3000000000 -Dest (Join-Path $VentoyRoot "Win10_x64.iso")
+` : '# Windows 10 ISO disabled'}
+
+# ---------- 4. Download llamafile & Python Embeddable ----------
+if (-not ((Test-Path (Join-Path $AiRoot "bin\\llamafile")) -and (Test-Path (Join-Path $AiRoot "bin\\llamafile.exe")) -and ((Get-Item (Join-Path $AiRoot "bin\\llamafile")).Length -ge 20000000))) {
+    $llLocal = Find-Local -Patterns @("llamafile-[0-9]*", "llamafile") -MinBytes 20000000
+    if (-not $llLocal) {
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/mozilla-ai/llamafile/releases/latest" -Headers @{"User-Agent"="RescueDrive-Setup"}
+        $asset = $rel.assets | Where-Object { $_.name -match '^llamafile-[0-9]+\\.[0-9]+(\\.[0-9]+)?$' } | Select-Object -First 1
+        if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -like "*llamafile*" -and $_.name -notmatch '\\.(zip|gz|sha256|txt|md)$' } | Select-Object -First 1 }
+        if ($asset) {
+            $llLocal = Join-Path $DownloadsDir $asset.name
+            Download-Resumable -Url $asset.browser_download_url -Dest $llLocal -Desc "llamafile (latest release)"
+        }
+    }
+    if ($llLocal) {
+        Copy-Item -Path $llLocal -Destination (Join-Path $AiRoot "bin\\llamafile") -Force
+        Copy-Item -Path $llLocal -Destination (Join-Path $AiRoot "bin\\llamafile.exe") -Force
+    } else { $MissingManual.Add("llamafile binary -> https://github.com/mozilla-ai/llamafile/releases") }
+}
+
+${expectWinPy ? `
+if (-not (Test-Path (Join-Path $AiRoot "bin\\win_python\\python.exe"))) {
+    $pyZip = Find-Local -Patterns @("python-3.13.12-embed-amd64.zip", "python-*-embed-amd64.zip") -MinBytes 5000000
+    if (-not $pyZip) {
+        $pyZip = Join-Path $DownloadsDir "python-3.13.12-embed-amd64.zip"
+        Download-Resumable -Url $WinPyUrl -Dest $pyZip -Desc "Python 3.13.12 Embeddable"
+    }
+    $pyDst = Join-Path $AiRoot "bin\\win_python"
+    New-Item -ItemType Directory -Path $pyDst -Force | Out-Null
+    Expand-Archive -Path $pyZip -DestinationPath $pyDst -Force
+}
+` : '# Python Embeddable disabled'}
+
+${expectClamav ? `
+New-Item -ItemType Directory -Path (Join-Path $AiRoot "db\\clamav") -Force | Out-Null
+foreach ($cvd in @("main.cvd", "daily.cvd", "bytecode.cvd")) {
+    Wait-AndCopyBrowserDownload -LabelText "ClamAV $cvd" -Url "https://www.clamav.net/downloads" -Pattern $cvd -MinBytes 100000 -Dest (Join-Path $AiRoot "db\\clamav\\$cvd")
+}
+` : '# ClamAV DB disabled'}
+
+# ---------- 5. Download Selected GGUF Models ----------
+${modelDownloadLines || '# (no models selected)'}
+
+# ---------- 6. Verify ----------
+$verify = Join-Path $AiRoot "verify_usb.ps1"
+if (Test-Path $verify) { & $verify }
+
+Write-Host ""
+if ($MissingManual.Count -eq 0) {
+    Write-Host "ALL DONE! Your RescueDrive USB is 100% built and ready to boot." -ForegroundColor Green
+} else {
+    Write-Host "AUTOMATIC SETUP COMPLETE! Drop these browser-only files into $DownloadsDir and re-run with -SkipPartition:" -ForegroundColor Yellow
+    foreach ($item in $MissingManual) { Write-Host "  • $item" -ForegroundColor Yellow }
+}
+`;
+}
+
 export function triggerFileDownload(content: string, filename: string, mime = 'text/plain;charset=utf-8') {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -2488,6 +4426,8 @@ export async function exportKitZip(
   zip.file('launch.bat', generateLaunchBat(config).replace(/\r?\n/g, '\r\n'));
   zip.file('verify_usb.sh', generateVerifyUsbSh(config, components, enabledIds).replace(/\r\n/g, '\n'));
   zip.file('verify_usb.ps1', generateVerifyUsbPs1(config, components, enabledIds).replace(/\r?\n/g, '\r\n'));
+  zip.file('build_usb.sh', generateBuildUsbSh(config, math, components, enabledIds).replace(/\r\n/g, '\n'));
+  zip.file('build_usb.ps1', generateBuildUsbPs1(config, math, components, enabledIds).replace(/\r?\n/g, '\r\n'));
   const enabledModels = components
     .filter((c) => c.category === 'model' && enabledIds[c.id])
     .map((c) => ({

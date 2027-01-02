@@ -309,10 +309,10 @@ export const KIT_COMPONENTS: KitComponent[] = [
 ];
 
 export const PHASE_LABELS: Record<1 | 2 | 3 | 4 | 5, { title: string; subtitle: string }> = {
-  1: { title: 'Phase 1: Downloads & Assets', subtitle: 'Gather ISOs, runtimes, and GGUF weights on your working PC.' },
-  2: { title: 'Phase 2: Ventoy Partitioning', subtitle: 'Install Ventoy with reserved unallocated space for your AI data partition.' },
-  3: { title: 'Phase 3: Populate Drive & Kit', subtitle: 'Copy ISOs, extract the generated kit bundle, and stage binaries and models.' },
-  4: { title: 'Phase 4: First-Boot Verification', subtitle: 'Test both Linux and WinPE modes on a VM or spare laptop.' },
+  1: { title: 'Phase 1: Downloads & Assets', subtitle: 'Automated (or auto-guided) by RescueDrive_Setup — manual reference links below.' },
+  2: { title: 'Phase 2: Ventoy Partitioning', subtitle: 'Automated by RescueDrive_Setup — manual instructions below if partitioning yourself.' },
+  3: { title: 'Phase 3: Populate Drive & Kit', subtitle: 'Automated by RescueDrive_Setup (kit is embedded inside the installer) — manual fallback below.' },
+  4: { title: 'Phase 4: First-Boot Verification', subtitle: 'Physical step: test both Linux and WinPE boot modes on a VM or spare laptop.' },
   5: { title: 'Phase 5: Field Safety Checks', subtitle: 'Confirm encryption, firmware, and backup readiness before live rescues.' },
 };
 
@@ -540,7 +540,7 @@ export const INITIAL_CHECKLIST: ChecklistItem[] = [
     id: 'stage_zip',
     phase: 3,
     title: 'Extract exported RescueDrive kit ZIP onto AI_DATA',
-    detail: 'Click Download Kit (.zip) in the top bar and extract its contents directly into the root of your exFAT data partition.',
+    detail: 'Skipped automatically if you ran RescueDrive_Setup (the kit is embedded inside it). Otherwise click Download Kit (.zip) in the top bar and extract it to the root of AI_DATA.',
     destination: 'AI_DATA/',
   },
   {
@@ -585,7 +585,7 @@ export const INITIAL_CHECKLIST: ChecklistItem[] = [
     id: 'stage_verify_usb',
     phase: 3,
     title: 'Run verify_usb.ps1 or verify_usb.sh pre-flight check',
-    detail: 'Confirms every expected binary, model, and ISO is present, non-empty, and prints SHA256 hashes before you reboot.',
+    detail: 'Runs automatically at the end of RescueDrive_Setup. Re-run manually anytime to confirm every binary, model, and playbook is intact with SHA256 hashes.',
     destination: 'AI_DATA/',
   },
   {

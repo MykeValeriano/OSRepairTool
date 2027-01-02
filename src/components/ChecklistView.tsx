@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Check, ExternalLink, RotateCcw, Search } from 'lucide-react';
+import { Check, ExternalLink, RotateCcw, Search, Sparkles } from 'lucide-react';
 import { PHASE_LABELS } from '../data/kitData';
 import { ChecklistItem, PartitionMath, ScriptConfig } from '../types';
 
@@ -11,6 +11,7 @@ interface ChecklistViewProps {
   enabledComponents: Record<string, boolean>;
   math: PartitionMath;
   config: ScriptConfig;
+  onOpenPlanner: () => void;
 }
 
 type StatusFilter = 'all' | 'remaining' | 'completed';
@@ -23,6 +24,7 @@ export function ChecklistView({
   enabledComponents,
   math,
   config,
+  onOpenPlanner,
 }: ChecklistViewProps) {
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [query, setQuery] = useState('');
@@ -64,7 +66,7 @@ export function ChecklistView({
               Build Checklist
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-              Progress saves automatically in your browser. Items adjust dynamically to your Drive Planner selections.
+              Phases 1–3 are now automated by <code className="font-mono text-xs">RescueDrive_Setup</code>. Use this checklist as a manual fallback reference and to complete Phases 4–5 after your USB finishes building.
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -80,6 +82,23 @@ export function ChecklistView({
               <span>Reset</span>
             </button>
           </div>
+        </div>
+
+        {/* Auto-Installer Shortcut Callout */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/25 px-4 py-3 text-xs">
+          <div className="flex items-start gap-2.5 text-slate-700 dark:text-slate-300">
+            <Sparkles className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              Want to skip manual downloading, partitioning, and copying? Run the single generated installer from Drive Planner Step 4 — then come back here for <strong>Phases 4 &amp; 5</strong>.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenPlanner}
+            className="font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+          >
+            Go to Drive Planner →
+          </button>
         </div>
 
         <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">

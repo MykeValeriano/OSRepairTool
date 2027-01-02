@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import { Download, RotateCcw } from 'lucide-react';
 import { DEFAULT_SCRIPT_CONFIG } from '../data/kitData';
-import { KitComponent, PartitionMath, ScriptConfig } from '../types';
+import { KbDocument, KitComponent, PartitionMath, ScriptConfig } from '../types';
 import {
   generateAgentGuiHtml,
   generateAgentPy,
+  generateAutoSetupPs1,
+  generateAutoSetupSh,
   generateLaunchBat,
   generateLaunchSh,
   generateStartHereTxt,
@@ -21,11 +23,12 @@ interface ScriptsExportViewProps {
   math: PartitionMath;
   components: KitComponent[];
   enabledIds: Record<string, boolean>;
+  kbDocs: KbDocument[];
   onDownloadZip: () => void;
   exportingZip: boolean;
 }
 
-type ScriptTab = 'agent_gui' | 'launch_sh' | 'launch_bat' | 'agent_py' | 'verify_ps1' | 'verify_sh' | 'readme';
+type ScriptTab = 'setup_sh' | 'setup_ps1' | 'agent_gui' | 'launch_sh' | 'launch_bat' | 'agent_py' | 'verify_ps1' | 'verify_sh' | 'readme';
 
 export function ScriptsExportView({
   config,
@@ -34,10 +37,11 @@ export function ScriptsExportView({
   math,
   components,
   enabledIds,
+  kbDocs,
   onDownloadZip,
   exportingZip,
 }: ScriptsExportViewProps) {
-  const [activeTab, setActiveTab] = useState<ScriptTab>('agent_gui');
+  const [activeTab, setActiveTab] = useState<ScriptTab>('setup_sh');
   const [guiViewMode, setGuiViewMode] = useState<'preview' | 'code'>('preview');
 
   const files = useMemo(() => {
@@ -50,6 +54,18 @@ export function ScriptsExportView({
         description: c.description,
       }));
     return {
+      setup_sh: {
+        filename: 'RescueDrive_Setup.sh',
+        label: 'RescueDrive_Setup.sh',
+        meta: 'All-in-one Ubuntu / Linux auto-installer · Embedded kit + downloads + Ventoy + format + verify',
+        content: generateAutoSetupSh(config, math, components, enabledIds, kbDocs),
+      },
+      setup_ps1: {
+        filename: 'RescueDrive_Setup.ps1',
+        label: 'RescueDrive_Setup.ps1',
+        meta: 'All-in-one Windows PowerShell auto-installer · Embedded kit + downloads + Ventoy + format + verify',
+        content: generateAutoSetupPs1(config, math, components, enabledIds, kbDocs),
+      },
       agent_gui: {
         filename: 'gui.html',
         label: 'agent/gui.html',
@@ -93,7 +109,7 @@ export function ScriptsExportView({
         content: generateStartHereTxt(config, math, components, enabledIds),
       },
     };
-  }, [config, math, components, enabledIds]);
+  }, [config, math, components, enabledIds, kbDocs]);
 
   const current = files[activeTab];
 
@@ -104,7 +120,7 @@ export function ScriptsExportView({
 
   const handleDownloadSingle = () => {
     const text =
-      activeTab === 'launch_bat' || activeTab === 'verify_ps1' || activeTab === 'readme'
+      activeTab === 'launch_bat' || activeTab === 'verify_ps1' || activeTab === 'setup_ps1' || activeTab === 'readme'
         ? current.content.replace(/\r?\n/g, '\r\n')
         : current.content.replace(/\r\n/g, '\n');
     triggerFileDownload(text, current.filename);

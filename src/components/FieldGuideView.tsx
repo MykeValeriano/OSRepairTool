@@ -213,20 +213,20 @@ export function FieldGuideView({ config }: FieldGuideViewProps) {
         </div>
       </section>
 
-      {/* Pre-Flight Verify Commands */}
+      {/* Pre-Flight Verify & Updating Commands */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
         <div>
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
-            Pre-Flight Verification (Before Rebooting)
+            Verify or Update Your USB Anytime
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Run the bundled verifier on your working PC to confirm every binary, model, and playbook landed in the right folder
+            <code className="font-mono">RescueDrive_Setup</code> runs <code className="font-mono">verify_usb</code> automatically at the end. Use these commands later to re-verify hashes or add new models without erasing your USB.
           </p>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Windows PowerShell (on {config.volumeLabel})</span>
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Re-verify on Windows PowerShell ({config.volumeLabel})</span>
               <CopyButton value=".\verify_usb.ps1 -Hash" compact />
             </div>
             <pre className="rounded-lg bg-slate-950 text-slate-100 p-3.5 text-xs font-mono overflow-x-auto border border-slate-800">
@@ -235,11 +235,29 @@ export function FieldGuideView({ config }: FieldGuideViewProps) {
           </div>
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Linux / macOS Terminal</span>
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Re-verify on Linux / macOS</span>
               <CopyButton value="bash verify_usb.sh --hash" compact />
             </div>
             <pre className="rounded-lg bg-slate-950 text-slate-100 p-3.5 text-xs font-mono overflow-x-auto border border-slate-800">
               {'bash verify_usb.sh --hash'}
+            </pre>
+          </div>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Update models/kit on Linux (keeps partitions)</span>
+              <CopyButton value="sudo bash ~/Downloads/RescueDrive_Setup.sh --skip-partition" compact />
+            </div>
+            <pre className="rounded-lg bg-slate-950 text-slate-100 p-3.5 text-xs font-mono overflow-x-auto border border-slate-800">
+              {'sudo bash ~/Downloads/RescueDrive_Setup.sh --skip-partition'}
+            </pre>
+          </div>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Update models/kit on Windows (keeps partitions)</span>
+              <CopyButton value={'powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\\Downloads\\RescueDrive_Setup.ps1" -SkipPartition'} compact />
+            </div>
+            <pre className="rounded-lg bg-slate-950 text-slate-100 p-3.5 text-xs font-mono overflow-x-auto border border-slate-800">
+              {'.\\RescueDrive_Setup.ps1 -SkipPartition'}
             </pre>
           </div>
         </div>

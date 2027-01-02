@@ -42,7 +42,7 @@ export function KnowledgeBaseView({
       id,
       filename: `${nextIdx}_${slug}.md`,
       title: trimmed,
-      summary: 'Custom offline troubleshooting playbook included in ZIP exports.',
+      summary: 'Custom offline troubleshooting playbook embedded in RescueDrive_Setup and ZIP exports.',
       content: `# ${trimmed}\n\n## Symptoms\n- Describe the error message or stop code.\n\n## Read-Only Checks\n- List diagnostic steps before modifying system files.\n\n## Repair Commands\n- Add verified commands for Linux or WinPE.`,
       isCustom: true,
     };
@@ -62,7 +62,7 @@ export function KnowledgeBaseView({
               Offline Knowledge Base
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-              Edit or add Markdown playbooks packaged into <span className="font-mono">agent/kb/</span> so smaller local models retrieve verified Microsoft commands.
+              Edit or add Markdown playbooks — your changes are automatically embedded in <span className="font-mono text-xs">RescueDrive_Setup</span> and ZIP exports under <span className="font-mono text-xs">agent/kb/</span>.
             </p>
           </div>
           <div className="flex items-center gap-2">
