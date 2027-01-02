@@ -2741,21 +2741,23 @@ if [ "$SKIP_PARTITION" -eq 0 ]; then
   sleep 2
 
   echo "[PHASE 2.3] Creating Partition 2 using 100% of trailing free space..."
-  FREE_LINE="$(parted -sm "$DISK" unit MiB print free | awk -F: '$5 ~ /^free/{last=$0} END{print last}')"
+  PART_TABLE="$(parted -sm "$DISK" print | awk -F: 'NR==2{print $6}')"
+  PART_ARG="primary"
+  [ "$PART_TABLE" = "gpt" ] && PART_ARG="$LABEL"
+  FREE_LINE="$(parted -sm "$DISK" unit s print free | awk -F: '$5 ~ /^free/{last=$0} END{print last}')"
   if [ -z "$FREE_LINE" ]; then
     echo "[ERROR] No trailing unallocated space found on $DISK after Ventoy install."
     exit 1
   fi
   FREE_START="$(echo "$FREE_LINE" | awk -F: '{print $2}' | tr -d ';')"
-  FREE_END="$(echo "$FREE_LINE" | awk -F: '{print $3}' | tr -d ';')"
-  echo "[INFO] Allocating $FREE_START -> $FREE_END as ONE exFAT partition labeled $LABEL..."
-  parted -s "$DISK" mkpart primary "$FREE_START" "$FREE_END"
+  echo "[INFO] Allocating $FREE_START -> 100% as ONE exFAT partition labeled $LABEL..."
+  parted -s -a optimal "$DISK" mkpart "$PART_ARG" "$FREE_START" 100%
 
   partprobe "$DISK" 2>/dev/null || true
   udevadm settle
   sleep 2
 
-  NEW_PART="$(lsblk -ln -o PATH,TYPE "$DISK" | awk '$2=="part"{p=$1} END{print p}')"
+  NEW_PART="$(lsblk -ln -o PATH,TYPE,LABEL "$DISK" | awk '$2=="part" && $3!="Ventoy" && $3!="VTOYEFI" {p=$1} END{print p}')"
   if [ -z "$NEW_PART" ]; then
     echo "[ERROR] Could not detect newly created partition on $DISK."
     exit 1
@@ -3280,6 +3282,7 @@ export function generateAutoSetupSh(
 #   Full automatic setup:        sudo bash RescueDrive_Setup.sh
 #   Pass disk directly:          sudo bash RescueDrive_Setup.sh /dev/sdX
 #   Already partitioned USB:     sudo bash RescueDrive_Setup.sh --skip-partition
+#   Force clean wipe/reinstall:  sudo bash RescueDrive_Setup.sh --force-wipe
 #   Custom Downloads cache dir:  sudo bash RescueDrive_Setup.sh --downloads ~/Downloads
 # ==============================================================================
 set -euo pipefail
@@ -3296,15 +3299,17 @@ USER_HOME="\${SUDO_USER:+$(eval echo "~$SUDO_USER")}"
 USER_HOME="\${USER_HOME:-$HOME}"
 DOWNLOADS="$USER_HOME/Downloads"
 SKIP_PARTITION=0
+FORCE_WIPE=0
 CHECK_ONLY=0
 DISK=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-partition) SKIP_PARTITION=1; shift ;;
+    --force-wipe)     FORCE_WIPE=1; shift ;;
     --check-only)     CHECK_ONLY=1; shift ;;
     --downloads)      DOWNLOADS="$2"; shift 2 ;;
-    -h|--help)        sed -n '2,22p' "\${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help)        sed -n '2,23p' "\${BASH_SOURCE[0]}"; exit 0 ;;
     /dev/*)           DISK="$1"; shift ;;
     *)                echo "[ERROR] Unknown option: $1"; exit 1 ;;
   esac
@@ -3665,7 +3670,58 @@ print(q4[0] if q4 else (files[0] if files else ""))
   fi
 }
 
-# ---------- 2. Download, Install Ventoy & Format AI_DATA ----------
+# ---------- 2. Auto-Detect USB State, Install Ventoy (if needed) & Format AI_DATA ----------
+unmount_disk_completely() {
+  local target="$1"
+  local mode="\${2:-tree}"
+  local attempt=0
+  local match_expr='($1 == d || $1 ~ ("^" d "[0-9p]"))'
+  [ "$mode" = "exact" ] && match_expr='($1 == d)'
+  while true; do
+    sync
+    mapfile -t ACTIVE_MNTS < <(awk -v d="$target" "$match_expr { print \\$1 }" /proc/mounts | sort -ru)
+    if [ "\${#ACTIVE_MNTS[@]}" -eq 0 ]; then
+      break
+    fi
+    for src in "\${ACTIVE_MNTS[@]}"; do
+      umount "$src" 2>/dev/null || {
+        if command -v udisksctl >/dev/null 2>&1; then
+          udisksctl unmount -b "$src" >/dev/null 2>&1 || true
+        fi
+        if awk -v s="$src" '$1 == s { f=1 } END { exit !f }' /proc/mounts; then
+          umount -f "$src" 2>/dev/null || true
+        fi
+      }
+    done
+    sleep 1
+    if ! awk -v d="$target" "$match_expr { f=1 } END { exit !f }" /proc/mounts; then
+      echo "[OK]  Cleanly unmounted $target."
+      break
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -eq 2 ] && command -v fuser >/dev/null 2>&1; then
+      echo "[INFO] Closing processes holding open files on $target..."
+      for src in "\${ACTIVE_MNTS[@]}"; do
+        fuser -km "$src" >/dev/null 2>&1 || true
+      done
+      sleep 1
+      continue
+    fi
+    if [ "$attempt" -ge 3 ]; then
+      echo ""
+      echo "[WAIT] $target is still mounted/busy:"
+      awk -v d="$target" "$match_expr { print \\"       \\" \\$1 \\" -> \\" \\$2 }" /proc/mounts
+      echo "       Close any open File Manager window or terminal using this USB."
+      echo "       Retrying automatically every 2s... (Press 'q' + Enter to cancel)"
+      local key=""
+      if read -r -t 2 key 2>/dev/null && [ "\${key,,}" = "q" ]; then
+        echo "[ABORT] Cancelled by user."
+        exit 1
+      fi
+    fi
+  done
+}
+
 if [ "$SKIP_PARTITION" -eq 0 ]; then
   if [ -z "$DISK" ]; then
     echo ""
@@ -3684,129 +3740,142 @@ if [ "$SKIP_PARTITION" -eq 0 ]; then
   TRAN="$(lsblk -dn -o TRAN "$DISK" | tr -d '[:space:]')"
   [ "$TRAN" = "usb" ] || { echo "[ABORT] $DISK is '$TRAN', not a USB drive."; exit 1; }
 
-  echo ""
-  echo "==================== CONFIRM FULL USB ERASE ===================="
-  lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL "$DISK"
-  echo "----------------------------------------------------------------"
-  echo "This will ERASE $DISK and automatically create:"
-  echo "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
-  echo "  • Partition 2: $LABEL (exFAT, 100% of $RESERVE_MB MB reserve, 0 GB unallocated)"
-  echo "================================================================"
-  read -r -p "Erase $DISK and begin? [y/N]: " CONFIRM
-  [[ "$CONFIRM" =~ ^[Yy]$ ]] || { echo "[ABORT] Cancelled. No changes made."; exit 1; }
+  NEED_VENTOY=1
+  NEED_AI_PART=1
+  EXISTING_AI_TO_FORMAT=""
 
-  # Download latest Ventoy if not already present (min 5 MB)
-  VENTOY_DIR=""
-  VENTOY_TAR="$(find_local 5000000 "ventoy-*-linux.tar.gz" || true)"
-  if [ -z "$VENTOY_TAR" ]; then
-    VENTOY_URL="$(curl -fsSL "https://api.github.com/repos/ventoy/Ventoy/releases/latest" | python3 -c '
+  if [ "$FORCE_WIPE" -eq 0 ]; then
+    HAS_VENTOY=0
+    HAS_AI=0
+    lsblk -ln -o LABEL "$DISK" 2>/dev/null | grep -qx "Ventoy" && HAS_VENTOY=1
+    lsblk -ln -o LABEL "$DISK" 2>/dev/null | grep -qx "$LABEL" && HAS_AI=1
+
+    FREE_LINE_CHECK="$(parted -sm "$DISK" unit s print free 2>/dev/null | awk -F: '$5 ~ /^free/{last=$0} END{print last}' || true)"
+    FREE_SIZE_S=0
+    if [ -n "$FREE_LINE_CHECK" ]; then
+      FREE_SIZE_S="$(echo "$FREE_LINE_CHECK" | awk -F: '{print $4}' | tr -d 's;')"
+      [[ "$FREE_SIZE_S" =~ ^[0-9]+$ ]] || FREE_SIZE_S=0
+    fi
+
+    if [ "$HAS_VENTOY" -eq 1 ] && [ "$HAS_AI" -eq 1 ]; then
+      echo ""
+      echo "[AUTO-DETECT] Ventoy + $LABEL already exist on $DISK!"
+      echo "              Skipping wipe & partitioning — resuming straight at file staging."
+      echo "              (Pass --force-wipe if you ever want to erase and rebuild from scratch.)"
+      NEED_VENTOY=0
+      NEED_AI_PART=0
+    elif [ "$HAS_VENTOY" -eq 1 ] && [ "$HAS_AI" -eq 0 ]; then
+      if [ "$FREE_SIZE_S" -ge 204800 ]; then
+        echo ""
+        echo "[AUTO-DETECT] Ventoy is already installed on $DISK with unallocated trailing space!"
+        echo "              Keeping Ventoy untouched — creating & formatting $LABEL automatically."
+        NEED_VENTOY=0
+        NEED_AI_PART=1
+      else
+        EXISTING_AI_CAND="$(lsblk -ln -o PATH,TYPE,LABEL "$DISK" | awk '$2=="part" && $3!="Ventoy" && $3!="VTOYEFI" {p=$1} END{print p}')"
+        if [ -n "$EXISTING_AI_CAND" ]; then
+          echo ""
+          echo "[AUTO-DETECT] Ventoy is installed on $DISK and partition $EXISTING_AI_CAND exists without label '$LABEL'."
+          read -r -p "Format $EXISTING_AI_CAND as exFAT '$LABEL' (keeps Ventoy)? [y/N]: " FMT_ANS
+          if [[ "$FMT_ANS" =~ ^[Yy]$ ]]; then
+            NEED_VENTOY=0
+            NEED_AI_PART=0
+            EXISTING_AI_TO_FORMAT="$EXISTING_AI_CAND"
+          fi
+        else
+          echo ""
+          echo "[AUTO-DETECT] Ventoy is installed on $DISK, but no trailing space is reserved for $LABEL."
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$NEED_VENTOY" -eq 1 ]; then
+    echo ""
+    echo "==================== CONFIRM FULL USB ERASE ===================="
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL "$DISK"
+    echo "----------------------------------------------------------------"
+    echo "This will ERASE $DISK and automatically create:"
+    echo "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
+    echo "  • Partition 2: $LABEL (exFAT, 100% of $RESERVE_MB MB reserve, 0 GB unallocated)"
+    echo "================================================================"
+    read -r -p "Erase $DISK and begin? [y/N]: " CONFIRM
+    [[ "$CONFIRM" =~ ^[Yy]$ ]] || { echo "[ABORT] Cancelled. No changes made."; exit 1; }
+
+    # Download latest Ventoy if not already present (min 5 MB)
+    VENTOY_DIR=""
+    VENTOY_TAR="$(find_local 5000000 "ventoy-*-linux.tar.gz" || true)"
+    if [ -z "$VENTOY_TAR" ]; then
+      VENTOY_URL="$(curl -fsSL "https://api.github.com/repos/ventoy/Ventoy/releases/latest" | python3 -c '
 import json, sys
 for a in json.load(sys.stdin).get("assets", []):
     n = a.get("name", "")
     if n.endswith("-linux.tar.gz"):
         print(a["browser_download_url"]); break
 ')"
-    VENTOY_TAR="$DOWNLOADS/$(basename "$VENTOY_URL")"
-    download_resumable "$VENTOY_URL" "$VENTOY_TAR" "Ventoy (latest Linux release)"
-  else
-    echo "[SKIP] Using cached Ventoy archive: $VENTOY_TAR"
+      VENTOY_TAR="$DOWNLOADS/$(basename "$VENTOY_URL")"
+      download_resumable "$VENTOY_URL" "$VENTOY_TAR" "Ventoy (latest Linux release)"
+    else
+      echo "[SKIP] Using cached Ventoy archive: $VENTOY_TAR"
+    fi
+
+    echo "[VENTOY] Extracting $VENTOY_TAR..."
+    tar -xzf "$VENTOY_TAR" -C "$TMP_DIR"
+    VENTOY_DIR="$(dirname "$(find "$TMP_DIR" -name 'Ventoy2Disk.sh' | head -n 1)")"
+
+    echo "[VENTOY] Unmounting $DISK (whole disk and any partitions)..."
+    unmount_disk_completely "$DISK" tree
+
+    echo "[VENTOY] Installing Ventoy ($VENTOY_GPT_FLAG -r $RESERVE_MB MB) on $DISK..."
+    while true; do
+      unmount_disk_completely "$DISK" tree
+      if ( cd "$VENTOY_DIR" && bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK" ); then
+        break
+      fi
+      echo ""
+      echo "[WAIT] Ventoy2Disk.sh did not complete yet. Ensuring $DISK is unmounted before retry..."
+      unmount_disk_completely "$DISK" tree
+      read -r -p "Press Enter to retry Ventoy install, or type 'q' to cancel: " RETRY_ANS
+      [ "\${RETRY_ANS,,}" = "q" ] && { echo "[ABORT] Cancelled by user."; exit 1; }
+    done
+
+    partprobe "$DISK" 2>/dev/null || true
+    udevadm settle
+    sleep 2
   fi
 
-  echo "[VENTOY] Extracting $VENTOY_TAR..."
-  tar -xzf "$VENTOY_TAR" -C "$TMP_DIR"
-  VENTOY_DIR="$(dirname "$(find "$TMP_DIR" -name 'Ventoy2Disk.sh' | head -n 1)")"
+  if [ -n "$EXISTING_AI_TO_FORMAT" ]; then
+    echo "[FORMAT] Formatting $EXISTING_AI_TO_FORMAT as exFAT labeled '$LABEL'..."
+    unmount_disk_completely "$EXISTING_AI_TO_FORMAT" exact
+    mkfs.exfat -L "$LABEL" "$EXISTING_AI_TO_FORMAT"
+    partprobe "$DISK" 2>/dev/null || true
+    udevadm trigger --subsystem-match=block 2>/dev/null || true
+    udevadm settle
+    sleep 2
+  elif [ "$NEED_AI_PART" -eq 1 ]; then
+    echo "[FORMAT] Creating Partition 2 using 100% of reserved unallocated space..."
+    PART_TABLE="$(parted -sm "$DISK" print | awk -F: 'NR==2{print $6}')"
+    PART_ARG="primary"
+    [ "$PART_TABLE" = "gpt" ] && PART_ARG="$LABEL"
+    FREE_LINE="$(parted -sm "$DISK" unit s print free | awk -F: '$5 ~ /^free/{last=$0} END{print last}')"
+    [ -n "$FREE_LINE" ] || { echo "[ERROR] No trailing unallocated space found after Ventoy install."; exit 1; }
+    FREE_START="$(echo "$FREE_LINE" | awk -F: '{print $2}' | tr -d ';')"
+    parted -s -a optimal "$DISK" mkpart "$PART_ARG" "$FREE_START" 100%
+    partprobe "$DISK" 2>/dev/null || true
+    udevadm settle
+    sleep 2
 
-  unmount_disk_completely() {
-    local target="$1"
-    local mode="\${2:-tree}"
-    local attempt=0
-    local match_expr='($1 == d || $1 ~ ("^" d "[0-9p]"))'
-    [ "$mode" = "exact" ] && match_expr='($1 == d)'
-    while true; do
-      sync
-      mapfile -t ACTIVE_MNTS < <(awk -v d="$target" "$match_expr { print \\$1 }" /proc/mounts | sort -ru)
-      if [ "\${#ACTIVE_MNTS[@]}" -eq 0 ]; then
-        break
-      fi
-      for src in "\${ACTIVE_MNTS[@]}"; do
-        umount "$src" 2>/dev/null || {
-          if command -v udisksctl >/dev/null 2>&1; then
-            udisksctl unmount -b "$src" >/dev/null 2>&1 || true
-          fi
-          if awk -v s="$src" '$1 == s { f=1 } END { exit !f }' /proc/mounts; then
-            umount -f "$src" 2>/dev/null || true
-          fi
-        }
-      done
-      sleep 1
-      if ! awk -v d="$target" "$match_expr { f=1 } END { exit !f }" /proc/mounts; then
-        echo "[OK]  Cleanly unmounted $target."
-        break
-      fi
-      attempt=$((attempt + 1))
-      if [ "$attempt" -eq 2 ] && command -v fuser >/dev/null 2>&1; then
-        echo "[INFO] Closing processes holding open files on $target..."
-        for src in "\${ACTIVE_MNTS[@]}"; do
-          fuser -km "$src" >/dev/null 2>&1 || true
-        done
-        sleep 1
-        continue
-      fi
-      if [ "$attempt" -ge 3 ]; then
-        echo ""
-        echo "[WAIT] $target is still mounted/busy:"
-        awk -v d="$target" "$match_expr { print \\"       \\" \\$1 \\" -> \\" \\$2 }" /proc/mounts
-        echo "       Close any open File Manager window or terminal using this USB."
-        echo "       Retrying automatically every 2s... (Press 'q' + Enter to cancel)"
-        local key=""
-        if read -r -t 2 key 2>/dev/null && [ "\${key,,}" = "q" ]; then
-          echo "[ABORT] Cancelled by user."
-          exit 1
-        fi
-      fi
-    done
-  }
+    NEW_PART="$(lsblk -ln -o PATH,TYPE,LABEL "$DISK" | awk '$2=="part" && $3!="Ventoy" && $3!="VTOYEFI" {p=$1} END{print p}')"
+    [ -n "$NEW_PART" ] || { echo "[ERROR] Could not locate new partition on $DISK."; exit 1; }
 
-  echo "[VENTOY] Unmounting $DISK (whole disk and any partitions)..."
-  unmount_disk_completely "$DISK" tree
-
-  echo "[VENTOY] Installing Ventoy ($VENTOY_GPT_FLAG -r $RESERVE_MB MB) on $DISK..."
-  while true; do
-    unmount_disk_completely "$DISK" tree
-    if ( cd "$VENTOY_DIR" && bash ./Ventoy2Disk.sh -I \${VENTOY_GPT_FLAG:+$VENTOY_GPT_FLAG} -r "$RESERVE_MB" "$DISK" ); then
-      break
-    fi
-    echo ""
-    echo "[WAIT] Ventoy2Disk.sh did not complete yet. Ensuring $DISK is unmounted before retry..."
-    unmount_disk_completely "$DISK" tree
-    read -r -p "Press Enter to retry Ventoy install, or type 'q' to cancel: " RETRY_ANS
-    [ "\${RETRY_ANS,,}" = "q" ] && { echo "[ABORT] Cancelled by user."; exit 1; }
-  done
-
-  partprobe "$DISK" 2>/dev/null || true
-  udevadm settle
-  sleep 2
-
-  echo "[FORMAT] Creating Partition 2 using 100% of reserved unallocated space..."
-  FREE_LINE="$(parted -sm "$DISK" unit MiB print free | awk -F: '$5 ~ /^free/{last=$0} END{print last}')"
-  [ -n "$FREE_LINE" ] || { echo "[ERROR] No trailing unallocated space found after Ventoy install."; exit 1; }
-  FREE_START="$(echo "$FREE_LINE" | awk -F: '{print $2}' | tr -d ';')"
-  FREE_END="$(echo "$FREE_LINE" | awk -F: '{print $3}' | tr -d ';')"
-  parted -s "$DISK" mkpart primary "$FREE_START" "$FREE_END"
-  partprobe "$DISK" 2>/dev/null || true
-  udevadm settle
-  sleep 2
-
-  NEW_PART="$(lsblk -ln -o PATH,TYPE "$DISK" | awk '$2=="part"{p=$1} END{print p}')"
-  [ -n "$NEW_PART" ] || { echo "[ERROR] Could not locate new partition on $DISK."; exit 1; }
-
-  echo "[FORMAT] Formatting $NEW_PART as exFAT labeled '$LABEL'..."
-  unmount_disk_completely "$NEW_PART" exact
-  mkfs.exfat -L "$LABEL" "$NEW_PART"
-  partprobe "$DISK" 2>/dev/null || true
-  udevadm trigger --subsystem-match=block 2>/dev/null || true
-  udevadm settle
-  sleep 2
+    echo "[FORMAT] Formatting $NEW_PART as exFAT labeled '$LABEL'..."
+    unmount_disk_completely "$NEW_PART" exact
+    mkfs.exfat -L "$LABEL" "$NEW_PART"
+    partprobe "$DISK" 2>/dev/null || true
+    udevadm trigger --subsystem-match=block 2>/dev/null || true
+    udevadm settle
+    sleep 2
+  fi
 else
   echo "[INFO] Skipping partitioning (--skip-partition). Using existing Ventoy & $LABEL partitions."
 fi
@@ -4110,11 +4179,13 @@ export function generateAutoSetupPs1(
     Check existing downloads: .\\RescueDrive_Setup.ps1 -CheckOnly
     Full auto setup:          .\\RescueDrive_Setup.ps1
     Already partitioned USB:  .\\RescueDrive_Setup.ps1 -SkipPartition
+    Force clean wipe:         .\\RescueDrive_Setup.ps1 -ForceWipe
 #>
 param(
     [int]$DiskNumber = -1,
     [string]$DownloadsDir = "$env:USERPROFILE\\Downloads",
     [switch]$SkipPartition,
+    [switch]$ForceWipe,
     [switch]$CheckOnly
 )
 
@@ -4357,7 +4428,7 @@ function Download-HfGguf([string]$Repo, [string]$Expected, [string]$Dest, [strin
     $script:MissingManual.Add("$LabelText -> https://huggingface.co/$Repo/tree/main")
 }
 
-# ---------- 1. Download, Install Ventoy & Format AI_DATA ----------
+# ---------- 1. Auto-Detect USB State, Install Ventoy (if needed) & Format AI_DATA ----------
 if (-not $SkipPartition) {
     Write-Host "=== Connected USB Drives ===" -ForegroundColor Cyan
     Get-Disk | Where-Object { $_.BusType -eq 'USB' } | Format-Table Number, FriendlyName, @{n='Size(GB)';e={[math]::Round($_.Size/1GB,1)}}, PartitionStyle -AutoSize
@@ -4365,39 +4436,62 @@ if (-not $SkipPartition) {
     $disk = Get-Disk -Number $DiskNumber -ErrorAction Stop
     if ($disk.BusType -ne 'USB') { throw "ABORT: Disk $DiskNumber is not USB." }
 
-    Write-Host ""
-    Write-Host "==================== CONFIRM FULL USB ERASE ====================" -ForegroundColor Red
-    Write-Host "Disk $DiskNumber : $($disk.FriendlyName) ($([math]::Round($disk.Size/1GB,1)) GB)"
-    Write-Host "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
-    Write-Host "  • Partition 2: $Label (exFAT, 100% of $ReserveMB MB reserve, 0 GB unallocated)"
-    Write-Host "================================================================" -ForegroundColor Red
-    $confirm = Read-Host "Erase Disk $DiskNumber and begin? [y/N]"
-    if ($confirm -notmatch '^[Yy]$') { throw "ABORT: Cancelled." }
-
-    $vZip = Find-Local -Patterns @("ventoy-*-windows.zip") -MinBytes 5000000
-    if (-not $vZip) {
-        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ventoy/Ventoy/releases/latest" -Headers @{"User-Agent"="RescueDrive-Setup"}
-        $asset = $rel.assets | Where-Object { $_.name -like "*-windows.zip" } | Select-Object -First 1
-        $vZip = Join-Path $DownloadsDir $asset.name
-        Download-Resumable -Url $asset.browser_download_url -Dest $vZip -Desc "Ventoy (latest Windows release)"
+    $needVentoy = $true
+    $needAiPart = $true
+    if (-not $ForceWipe) {
+        $volsOnDisk = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction SilentlyContinue | Get-Volume -ErrorAction SilentlyContinue)
+        $hasVentoy = [bool]($volsOnDisk | Where-Object { $_.FileSystemLabel -eq 'Ventoy' })
+        $hasAi     = [bool]($volsOnDisk | Where-Object { $_.FileSystemLabel -eq $Label })
+        $freeBytes = [long]$disk.LargestFreeExtent
+        if ($hasVentoy -and $hasAi) {
+            Write-Host "[AUTO-DETECT] Ventoy + $Label already exist on Disk $DiskNumber — skipping wipe & resuming straight at staging!" -ForegroundColor Green
+            $needVentoy = $false
+            $needAiPart = $false
+        } elseif ($hasVentoy -and -not $hasAi -and $freeBytes -ge 100MB) {
+            Write-Host "[AUTO-DETECT] Ventoy already installed on Disk $DiskNumber with unallocated space — creating & formatting $Label without wiping Ventoy!" -ForegroundColor Green
+            $needVentoy = $false
+            $needAiPart = $true
+        }
     }
-    $vTmp = Join-Path $env:TEMP "rescuedrive_ventoy"
-    if (Test-Path $vTmp) { Remove-Item $vTmp -Recurse -Force }
-    Expand-Archive -Path $vZip -DestinationPath $vTmp -Force
-    $vExe = (Get-ChildItem -Path $vTmp -Filter "Ventoy2Disk.exe" -Recurse | Select-Object -First 1).FullName
-    $vDir = Split-Path -Parent $vExe
 
-    Write-Host "[VENTOY] Installing Ventoy on Disk $DiskNumber..." -ForegroundColor Cyan
-    $vArgs = @("VTOYCLI", "/I", "/PhyDrive:$DiskNumber"${gptArg ? `, "${gptArg}"` : ''}, "/R:$ReserveMB")
-    $proc = Start-Process -FilePath $vExe -ArgumentList $vArgs -WorkingDirectory $vDir -Wait -PassThru
-    if ($proc.ExitCode -ne 0) { throw "Ventoy2Disk.exe failed (exit $($proc.ExitCode))." }
+    if ($needVentoy) {
+        Write-Host ""
+        Write-Host "==================== CONFIRM FULL USB ERASE ====================" -ForegroundColor Red
+        Write-Host "Disk $DiskNumber : $($disk.FriendlyName) ($([math]::Round($disk.Size/1GB,1)) GB)"
+        Write-Host "  • Partition 1: Ventoy (${config.partitionStyle}) + hidden ~32 MB VTOYEFI"
+        Write-Host "  • Partition 2: $Label (exFAT, 100% of $ReserveMB MB reserve, 0 GB unallocated)"
+        Write-Host "================================================================" -ForegroundColor Red
+        $confirm = Read-Host "Erase Disk $DiskNumber and begin? [y/N]"
+        if ($confirm -notmatch '^[Yy]$') { throw "ABORT: Cancelled." }
 
-    Start-Sleep -Seconds 3
-    Update-HostStorageCache
-    Write-Host "[FORMAT] Creating Partition 2 ($Label, exFAT, 100% of reserve)..." -ForegroundColor Cyan
-    $newPart = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter
-    Format-Volume -Partition $newPart -FileSystem exFAT -NewFileSystemLabel $Label -Confirm:$false | Out-Null
-    Start-Sleep -Seconds 2
+        $vZip = Find-Local -Patterns @("ventoy-*-windows.zip") -MinBytes 5000000
+        if (-not $vZip) {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ventoy/Ventoy/releases/latest" -Headers @{"User-Agent"="RescueDrive-Setup"}
+            $asset = $rel.assets | Where-Object { $_.name -like "*-windows.zip" } | Select-Object -First 1
+            $vZip = Join-Path $DownloadsDir $asset.name
+            Download-Resumable -Url $asset.browser_download_url -Dest $vZip -Desc "Ventoy (latest Windows release)"
+        }
+        $vTmp = Join-Path $env:TEMP "rescuedrive_ventoy"
+        if (Test-Path $vTmp) { Remove-Item $vTmp -Recurse -Force }
+        Expand-Archive -Path $vZip -DestinationPath $vTmp -Force
+        $vExe = (Get-ChildItem -Path $vTmp -Filter "Ventoy2Disk.exe" -Recurse | Select-Object -First 1).FullName
+        $vDir = Split-Path -Parent $vExe
+
+        Write-Host "[VENTOY] Installing Ventoy on Disk $DiskNumber..." -ForegroundColor Cyan
+        $vArgs = @("VTOYCLI", "/I", "/PhyDrive:$DiskNumber"${gptArg ? `, "${gptArg}"` : ''}, "/R:$ReserveMB")
+        $proc = Start-Process -FilePath $vExe -ArgumentList $vArgs -WorkingDirectory $vDir -Wait -PassThru
+        if ($proc.ExitCode -ne 0) { throw "Ventoy2Disk.exe failed (exit $($proc.ExitCode))." }
+
+        Start-Sleep -Seconds 3
+        Update-HostStorageCache
+    }
+
+    if ($needAiPart) {
+        Write-Host "[FORMAT] Creating Partition 2 ($Label, exFAT, 100% of reserve)..." -ForegroundColor Cyan
+        $newPart = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter
+        Format-Volume -Partition $newPart -FileSystem exFAT -NewFileSystemLabel $Label -Confirm:$false | Out-Null
+        Start-Sleep -Seconds 2
+    }
 }
 
 $VentoyVol = Get-Volume -FileSystemLabel "Ventoy" -ErrorAction SilentlyContinue
